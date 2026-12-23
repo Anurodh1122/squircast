@@ -488,7 +488,7 @@ impl App {
         let angle = self.view().angle;
         let saved = self.render.screen_shot(angle).and_then(|(w, h, p)| {
             let png = clip::png(w, h, &p)?;
-            let folder = pictures_folder()?.join("Squircast");
+            let folder = pictures_folder()?.join("SquirCast");
             std::fs::create_dir_all(&folder)?;
             std::fs::write(folder.join(shot_name()), &png)?;
             Ok(clip::set_image(self.hwnd, &png).is_ok())
@@ -912,7 +912,7 @@ impl App {
                     self.set_state(s);
                 }
                 LinkEvent::DeviceName(n) => {
-                    let title = wide(&format!("{n} - Squircast {}", env!("CARGO_PKG_VERSION")));
+                    let title = wide(&format!("{n} - SquirCast {}", env!("CARGO_PKG_VERSION")));
                     let _ = unsafe { SetWindowTextW(self.hwnd, PCWSTR(title.as_ptr())) };
                     self.name = n;
                     self.dirty = true;
@@ -1345,7 +1345,7 @@ fn pictures_folder() -> Result<PathBuf> {
 /// Local date and time, to the millisecond so that two shots never share a name.
 fn shot_name() -> String {
     let t = unsafe { GetLocalTime() };
-    format!("Squircast {}-{:02}-{:02} {:02}.{:02}.{:02}.{:03}.png", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds)
+    format!("SquirCast {}-{:02}-{:02} {:02}.{:02}.{:02}.{:03}.png", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds)
 }
 
 /// What the phone is told about a ticked line.
@@ -1424,7 +1424,7 @@ pub fn run(
             ..Default::default()
         };
         RegisterClassExW(&wc);
-        let title = wide(&format!("Squircast {}", env!("CARGO_PKG_VERSION")));
+        let title = wide(&format!("SquirCast {}", env!("CARGO_PKG_VERSION")));
         CreateWindowExW(
             WS_EX_NOREDIRECTIONBITMAP | WS_EX_APPWINDOW,
             class,

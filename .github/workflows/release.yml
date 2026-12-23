@@ -68,5 +68,5 @@ jobs:
         run: |
           $files = @('target/release/squircast.exe') + (Get-ChildItem installer/out/squircast-setup-*.exe).FullName
           $files += 'installer/out/THIRD_PARTY_NOTICES.txt'
-          gh release create $env:GITHUB_REF_NAME $files --draft --verify-tag --title "Squircast $env:GITHUB_REF_NAME" --generate-notes
+          gh release create $env:GITHUB_REF_NAME $files --draft --verify-tag --title "SquirCast $env:GITHUB_REF_NAME" --generate-notes
           if ($LASTEXITCODE -ne 0) { throw 'release failed' }

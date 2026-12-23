@@ -1,8 +1,8 @@
 <div align="center">
 
-<img src="assets/squircast.svg" width="112" height="112" alt="Squircast icon">
+<img src="assets/squircast.svg" width="112" height="112" alt="SquirCast icon">
 
-# Squircast
+# SquirCast
 
 **Your iPhone in a window on Windows, over USB or Wi-Fi, with no app on the phone**
 
@@ -15,9 +15,9 @@
 
 </div>
 
-<!-- SCREENSHOT PLACEHOLDER: add a picture of the Squircast window here. -->
+<!-- SCREENSHOT PLACEHOLDER: add a picture of the SquirCast window here. -->
 
-Squircast is not affiliated with or endorsed by Apple. iPhone is a trademark of Apple Inc. iOS is a trademark of Cisco, used by Apple under licence.
+SquirCast is not affiliated with or endorsed by Apple. iPhone is a trademark of Apple Inc. iOS is a trademark of Cisco, used by Apple under licence.
 
 ## Features
 
@@ -46,27 +46,27 @@ On the PC, from the Microsoft Store:
 On the iPhone:
 
 3. Turn on **Developer Mode**: Settings > Privacy & Security > Developer Mode > on. The phone restarts; unlock it, tap **Turn On** and enter the passcode.
-   If there is no Developer Mode entry, do steps 4 to 6 first: Squircast asks the phone to show it. Then turn it on. (Not tried yet on a phone that never had the entry.)
+   If there is no Developer Mode entry, do steps 4 to 6 first: SquirCast asks the phone to show it. Then turn it on. (Not tried yet on a phone that never had the entry.)
 
 First connection, with a **cable** and **Internet**:
 
 4. Plug the iPhone in and unlock it.
 5. Tap **Trust** on the phone and enter the passcode.
-6. Start Squircast. The first time it downloads Apple's developer disk image and prepares the phone.
+6. Start SquirCast. The first time it downloads Apple's developer disk image and prepares the phone.
 
-After that, unplug if you like: with the PC and the phone on the same network, Squircast connects over Wi-Fi. If Windows Firewall asks, allow it on private networks.
+After that, unplug if you like: with the PC and the phone on the same network, SquirCast connects over Wi-Fi. If Windows Firewall asks, allow it on private networks.
 
 ## Install
 
 Download `squircast-setup-<version>.exe` from this repository's Releases page and run it. It installs for your user only, with no administrator rights, and can add a desktop shortcut and start with Windows. It warns if Apple Devices or HEVC Video Extensions are missing. The plain `squircast.exe` on the same page runs without installing.
 
-Uninstall from Windows Settings; it asks whether to delete Squircast's settings, logs and downloads too.
+Uninstall from Windows Settings; it asks whether to delete SquirCast's settings, logs and downloads too.
 
 The program is not code signed, so Windows SmartScreen may say "Windows protected your PC". Choose **More info** > **Run anyway** if you downloaded it from this repository. Or build it yourself (below).
 
 ## Use
 
-The iPhone must be unlocked to connect. Keyboard shortcuts work while the Squircast window has the focus. Set the phone's hardware keyboard layout to US.
+The iPhone must be unlocked to connect. Keyboard shortcuts work while the SquirCast window has the focus. Set the phone's hardware keyboard layout to US.
 
 | Do | How |
 |---|---|
@@ -81,7 +81,7 @@ The iPhone must be unlocked to connect. Keyboard shortcuts work while the Squirc
 | Search (Spotlight) | Ctrl+3 |
 | Control Center | Ctrl+4 |
 | Paste the PC clipboard (text or picture) | Ctrl+V |
-| Screenshot | Ctrl+S: saved in `Pictures\Squircast` and copied |
+| Screenshot | Ctrl+S: saved in `Pictures\SquirCast` and copied |
 | Mute on this PC | Ctrl+M |
 | Bigger, smaller, actual size | Ctrl + `+`, `-`, `0` |
 | Send a file | Drop it on the window |
@@ -93,7 +93,7 @@ Text or pictures copied on the phone are put on the PC clipboard automatically.
 
 A dropped file goes into the folder of an app that shares its documents with the Files app (VLC is preferred). The message says which one.
 
-**Tray icon:** click it to open the window. Closing the window turns Squircast off. Its menu has:
+**Tray icon:** click it to open the window. Closing the window turns SquirCast off. Its menu has:
 
 - **Turn off** / **Turn on**: Turn off disconnects the phone, hides the window and stays in the tray. Turn on (or a click on the icon) connects again.
 - **Start with Windows**, the options below, and **Quit**, the way to exit completely
@@ -105,10 +105,10 @@ Tick these in the window menu or the tray menu:
 | Option | Default | What it does |
 |---|---|---|
 | Dim iPhone while mirroring | Off | Turns the phone's brightness down; on close sets it to about half. |
-| Lock iPhone when closing | Off | Locks the phone when you quit or turn Squircast off, and when the PC goes to sleep. |
+| Lock iPhone when closing | Off | Locks the phone when you quit or turn SquirCast off, and when the PC goes to sleep. |
 | Always on top | Off | Keeps the window above others. |
-| Silence iPhone while mirroring | On | Mutes the phone itself; unmutes when you quit or turn Squircast off. After PC sleep it stays muted until then. |
-| Start with Windows (tray menu) | Off | When you sign in, starts Squircast in the tray, turned off. Click the icon to connect. |
+| Silence iPhone while mirroring | On | Mutes the phone itself; unmutes when you quit or turn SquirCast off. After PC sleep it stays muted until then. |
+| Start with Windows (tray menu) | Off | When you sign in, starts SquirCast in the tray, turned off. Click the icon to connect. |
 
 Files are in `%LOCALAPPDATA%\squircast`. For a fixed or VPN address of the phone, put the IP or host name on one line in a file named `address` there (not tested with a VPN).
 
@@ -119,7 +119,7 @@ The log is `%LOCALAPPDATA%\squircast\log` (the run before it is `log.old`).
 | Problem | Try |
 |---|---|
 | "Cannot reach the Apple device service" | Install Apple Devices and open it once. |
-| Message about HEVC or the video decoder | Install HEVC Video Extensions, update the graphics driver, restart Squircast. |
+| Message about HEVC or the video decoder | Install HEVC Video Extensions, update the graphics driver, restart SquirCast. |
 | Stays on "Searching for iPhone" | Unlock the phone. Use the cable. For Wi-Fi, check both are on the same network and the first cable connection was done. |
 | "Could not prepare your iPhone" | Unlock it, check Developer Mode, check the Internet connection. The preparation is repeated after every phone restart. |
 | Trust was refused | Unplug, plug in again and tap Trust. |
@@ -127,7 +127,7 @@ The log is `%LOCALAPPDATA%\squircast\log` (the run before it is `log.old`).
 ### Known limits
 
 - **HEVC Video Extensions are required.** Without them there is no picture.
-- **Dimming** works by pressing the phone's brightness keys. The screen can flash or brighten, mostly because auto-brightness raises it again; Squircast then dims it again. It does not restore your exact earlier brightness.
+- **Dimming** works by pressing the phone's brightness keys. The screen can flash or brighten, mostly because auto-brightness raises it again; SquirCast then dims it again. It does not restore your exact earlier brightness.
 - **Silencing uses the phone's Mute key**, which toggles. If you change mute on the phone while connected, it can get out of step and end up the wrong way round. Press Mute once on the phone, or turn the option off.
 - **Lip sync** between sound and picture can be slightly off, especially after a stall or on weak Wi-Fi. It has not been measured.
 - Wi-Fi is less smooth than the cable on a weak network.
@@ -164,6 +164,6 @@ Created and maintained by [Anurodh1122](https://github.com/Anurodh1122).
 
 ## Licence
 
-Squircast's own code: [MIT](LICENSE).
+SquirCast's own code: [MIT](LICENSE).
 
 Third-party parts keep their own licences: see [THIRD_PARTY.md](THIRD_PARTY.md). Note that the bundled Fraunhofer FDK AAC decoder is under its own licence, which **grants no patent rights**.

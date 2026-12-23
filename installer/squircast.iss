@@ -1,18 +1,18 @@
-; Squircast installer (Inno Setup 6.3 or newer). Per user, no administrator rights.
+; SquirCast installer (Inno Setup 6.3 or newer). Per user, no administrator rights.
 ; From the repository root:
 ;   cargo build --release
 ;   pwsh installer/notices.ps1
 ;   iscc installer/squircast.iss
 ; Output: installer/out/squircast-setup-<version>.exe
 
-#define AppName "Squircast"
+#define AppName "SquirCast"
 #define ExeName "squircast.exe"
 #define Exe "..\target\release\" + ExeName
 
 ; These repeat crates/ui/src/shell.rs. installer/check.ps1 fails when they differ.
 #define WindowClass "SquircastWindow"
 #define MutexName "Local\squircast"
-#define RunValue "Squircast"
+#define RunValue "SquirCast"
 ; WM_APP + 2, and the command that quits (lifts fingers, restores the phone, exits).
 #define WmShell "32770"
 #define CmdQuit "3"
@@ -139,12 +139,12 @@ begin
   Missing := '';
   if not PackageInstalled('AppleInc.AppleDevices_') and
      not RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\Apple Mobile Device Service') then
-    Missing := Missing + '- Apple Devices app (Microsoft Store). Squircast reaches the iPhone through it.' + #13#10;
+    Missing := Missing + '- Apple Devices app (Microsoft Store). SquirCast reaches the iPhone through it.' + #13#10;
   if not PackageInstalled('Microsoft.HEVCVideoExtension') then
     Missing := Missing + '- HEVC Video Extensions (Microsoft Store). Windows needs it to show the iPhone screen.' + #13#10;
   if Missing <> '' then
-    SuppressibleMsgBox('Squircast also needs the following, which was not found on this PC:' + #13#10#13#10 +
-      Missing + #13#10 + 'Setup will continue. Install it before you start Squircast.', mbInformation, MB_OK, IDOK);
+    SuppressibleMsgBox('SquirCast also needs the following, which was not found on this PC:' + #13#10#13#10 +
+      Missing + #13#10 + 'Setup will continue. Install it before you start SquirCast.', mbInformation, MB_OK, IDOK);
 end;
 
 function InitializeSetup: Boolean;
@@ -157,14 +157,14 @@ function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := '';
   if not CloseApp then
-    Result := 'Squircast is still running. Quit it from its tray icon, then run Setup again.';
+    Result := 'SquirCast is still running. Quit it from its tray icon, then run Setup again.';
 end;
 
 function InitializeUninstall: Boolean;
 begin
   Result := CloseApp;
   if not Result then
-    SuppressibleMsgBox('Squircast is still running. Quit it from its tray icon, then uninstall again.', mbError, MB_OK, IDOK);
+    SuppressibleMsgBox('SquirCast is still running. Quit it from its tray icon, then uninstall again.', mbError, MB_OK, IDOK);
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
@@ -176,7 +176,7 @@ begin
   Data := ExpandConstant('{localappdata}\squircast');
   // Silent uninstalls keep the data. A message box alone would still show with /VERYSILENT.
   if DirExists(Data) and not UninstallSilent then
-    if SuppressibleMsgBox('Also delete Squircast''s settings, logs and downloaded files?' + #13#10#13#10 + Data,
+    if SuppressibleMsgBox('Also delete SquirCast''s settings, logs and downloaded files?' + #13#10#13#10 + Data,
          mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES then
       DelTree(Data, True, True, True);
 end;

@@ -1,12 +1,12 @@
 # Third-party software
 
-Squircast's own code is MIT (see `LICENSE`). The parts below belong to others and keep their own
+SquirCast's own code is MIT (see `LICENSE`). The parts below belong to others and keep their own
 licences. Keep this file with every copy of the program.
 
 No GPL or LGPL code is included. One part, the Fraunhofer FDK AAC decoder, has its own licence
 that is not an open source licence in the OSI sense and grants no patent rights.
 
-## Code taken or ported into Squircast
+## Code taken or ported into SquirCast
 
 | Project | Licence | What was used |
 |---|---|---|
@@ -43,7 +43,7 @@ SOFTWARE.
 
 Used through the Rust crates `fdk-aac` and `fdk-aac-sys` (the bindings are MIT). `fdk-aac-sys`
 compiles the Fraunhofer FDK AAC Codec Library for Android and links it statically into the program.
-Squircast does not modify it.
+SquirCast does not modify it.
 
 - Source code, free of charge: the `fdk-aac-sys` 0.5.0 crate contains the exact source used, in its
   `aac` folder: https://crates.io/crates/fdk-aac-sys/0.5.0
@@ -151,7 +151,7 @@ amm-info@iis.fraunhofer.de
 
 ## Not included in the program
 
-Apple's developer disk image is Apple's property. It is not shipped with Squircast; the program
+Apple's developer disk image is Apple's property. It is not shipped with SquirCast; the program
 downloads it on first use from https://github.com/doronz88/DeveloperDiskImage and keeps it on your
 PC. The Apple Devices app and Microsoft's HEVC Video Extensions are installed by you from the
 Microsoft Store.

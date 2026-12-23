@@ -20,7 +20,7 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     if !mirror_ui::end_earlier_version() {
-        mirror_ui::fatal("The earlier version, iPhone Mirroring, is still running. Quit it from its tray icon, then start Squircast again.");
+        mirror_ui::fatal("The earlier version, iPhone Mirroring, is still running. Quit it from its tray icon, then start SquirCast again.");
         return Ok(());
     }
     mirror_ui::migrate_data();
@@ -52,6 +52,6 @@ fn main() -> anyhow::Result<()> {
         Err(_) => "an internal error".into(),
     };
     eprintln!("app: ended: {why}");
-    mirror_ui::fatal(&format!("Squircast had to stop: {why}.\n\nDetails are in %LOCALAPPDATA%\\squircast\\log."));
+    mirror_ui::fatal(&format!("SquirCast had to stop: {why}.\n\nDetails are in %LOCALAPPDATA%\\squircast\\log."));
     result.unwrap_or(Ok(()))
 }

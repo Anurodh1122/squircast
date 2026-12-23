@@ -27,7 +27,7 @@ pub type Flags = Arc<[AtomicBool; 4]>;
 
 const WM_TRAY: u32 = WM_APP;
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-const RUN_VALUE: PCWSTR = w!("Squircast");
+const RUN_VALUE: PCWSTR = w!("SquirCast");
 /// The names of the value, the instance and the window before the app was renamed.
 const OLD_RUN_VALUE: PCWSTR = w!("iPhone Mirroring");
 const OLD_INSTANCE: PCWSTR = w!("Local\\iphone-mirror");
@@ -118,7 +118,7 @@ fn end_other(name: PCWSTR, class: PCWSTR, longest: Duration) -> bool {
 /// The app cannot go on: say so instead of just disappearing.
 pub fn fatal(why: &str) {
     let text = wide(why);
-    unsafe { MessageBoxW(None, PCWSTR(text.as_ptr()), w!("Squircast"), MB_OK | MB_ICONERROR | MB_SETFOREGROUND) };
+    unsafe { MessageBoxW(None, PCWSTR(text.as_ptr()), w!("SquirCast"), MB_OK | MB_ICONERROR | MB_SETFOREGROUND) };
 }
 
 fn run_command(exe: &str) -> String {
@@ -194,7 +194,7 @@ thread_local! {
 }
 
 fn tooltip(off: bool) -> &'static str {
-    if off { "Squircast (off)" } else { "Squircast" }
+    if off { "SquirCast (off)" } else { "SquirCast" }
 }
 
 fn power_label(off: bool) -> &'static str {
@@ -448,7 +448,7 @@ mod tests {
         let of = |a: &[&str]| starts_off(a.iter().map(Into::into));
         assert!(of(&["squircast.exe", "--tray"]));
         assert!(!of(&["squircast.exe"]));
-        assert_eq!((tooltip(false), tooltip(true)), ("Squircast", "Squircast (off)"));
+        assert_eq!((tooltip(false), tooltip(true)), ("SquirCast", "SquirCast (off)"));
         assert_eq!((power_label(false), power_label(true)), ("Turn off", "Turn on"));
     }
 

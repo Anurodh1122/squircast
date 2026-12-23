@@ -1,4 +1,4 @@
-"""Draws the Squircast icons: squircast.svg, squircast.ico and squircast-off.ico (greys), next to this file.
+"""Draws the SquirCast icons: squircast.svg, squircast.ico and squircast-off.ico (greys), next to this file.
 
 Run with a throwaway venv:  uv venv <dir> && uv pip install -p <dir> resvg-py pillow
 Then:                       <dir>/Scripts/python make_icon.py [preview-dir]

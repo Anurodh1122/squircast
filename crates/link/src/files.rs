@@ -128,7 +128,7 @@ async fn copy(afc: &mut AfcClient, source: &mut tokio::fs::File, to: &str, stop:
     let mut buffer = vec![0; CHUNK];
     let result = loop {
         if stop.is_closed() {
-            break Err("Squircast was closed".to_string());
+            break Err("SquirCast was closed".to_string());
         }
         let n = match source.read(&mut buffer).await {
             Ok(0) => break Ok(()),
