@@ -1,4 +1,4 @@
-# Squircast
+# <img src="assets/squircast.svg" width="40" alt=""> Squircast
 
 See and control your iPhone in a window on Windows, over USB or Wi-Fi, with no app on the phone.
 
