@@ -1,6 +1,19 @@
-# <img src="assets/squircast.svg" width="40" alt=""> Squircast
+<div align="center">
 
-See and control your iPhone in a window on Windows, over USB or Wi-Fi, with no app on the phone.
+<img src="assets/squircast.svg" width="112" height="112" alt="Squircast icon">
+
+# Squircast
+
+**Your iPhone in a window on Windows, over USB or Wi-Fi, with no app on the phone**
+
+![Windows 11](https://img.shields.io/badge/Windows-11-0078D4)
+![iOS 27+](https://img.shields.io/badge/iOS-27%2B-black)
+![Rust](https://img.shields.io/badge/Rust-native-DE6428)
+[![Licence: MIT](https://img.shields.io/badge/licence-MIT-2ea44f)](LICENSE)
+
+[Features](#features) · [Setup](#setup-once) · [Install](#install) · [Controls](#use) · [Troubleshooting](#troubleshooting) · [Credits](#credits)
+
+</div>
 
 <!-- SCREENSHOT PLACEHOLDER: add a picture of the Squircast window here. -->
 
