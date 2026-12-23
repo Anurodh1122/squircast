@@ -1,0 +1,72 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+
+      - name: Installer and app agree
+        shell: pwsh
+        run: ./installer/check.ps1
+
+      # Not run here (no GPU, HEVC decoder or iPhone on the runner). Run them locally before tagging:
+      #   all of mirror-video (crates/video/tests/decode.rs: D3D11 and the HEVC decoder)
+      #   mirror-ui render::tests::a_screenshot_is_the_screen_alone_at_full_size (graphics card)
+      #   mirror-ui app::tests::a_right_click_never_puts_a_second_finger_down (graphics card)
+      #   mirror-ui app::tests::a_missing_decoder_says_what_to_install_and_is_not_tried_for_every_frame (graphics card)
+      #   mirror-ui app::tests::drawing_goes_on_with_a_new_graphics_device (graphics card)
+      #   mirror-ui app::tests::turning_off_lifts_the_finger_and_showing_turns_on_again (graphics card)
+      # The audio output test runs but checks nothing without a sound device.
+      # Anything that needs the phone has no automated test and is checked by hand.
+      - name: Tests
+        run: >
+          cargo test --workspace --locked --exclude mirror-video --
+          --skip a_screenshot_is_the_screen_alone
+          --skip a_right_click_never_puts
+          --skip a_missing_decoder_says
+          --skip drawing_goes_on_with
+          --skip turning_off_lifts_the_finger_and_showing_turns_on_again
+
+      - name: Build
+        run: cargo build --workspace --release --locked
+
+      - name: Version matches the tag
+        shell: pwsh
+        run: |
+          $v = (Get-Item target/release/squircast.exe).VersionInfo
+          $have = "$($v.FileMajorPart).$($v.FileMinorPart).$($v.FileBuildPart)"
+          if ("v$have" -ne $env:GITHUB_REF_NAME) { throw "tag $env:GITHUB_REF_NAME, exe $have" }
+
+      - name: Installer
+        shell: pwsh
+        run: |
+          ./installer/notices.ps1
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'Inno Setup install failed' }
+          }
+          & $iscc installer/squircast.iss
+          if ($LASTEXITCODE -ne 0) { throw 'ISCC failed' }
+
+      # A draft: look at it, then publish it by hand.
+      - name: Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $files = @('target/release/squircast.exe') + (Get-ChildItem installer/out/squircast-setup-*.exe).FullName
+          $files += 'installer/out/THIRD_PARTY_NOTICES.txt'
+          gh release create $env:GITHUB_REF_NAME $files --draft --verify-tag --title "Squircast $env:GITHUB_REF_NAME" --generate-notes
+          if ($LASTEXITCODE -ne 0) { throw 'release failed' }

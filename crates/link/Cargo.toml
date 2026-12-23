@@ -1,0 +1,32 @@
+[package]
+name = "mirror-link"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+mirror-core.workspace = true
+idevice = { version = "=0.1.68", default-features = false, features = [
+    "ring",
+    "usbmuxd",
+    "amfi",
+    "pair",
+    "core_device",
+    "core_device_proxy",
+    "tunnel_tcp_stack",
+    "rsd",
+    "display_stream",
+    "cryptexd",
+    "tss",
+    "house_arrest",
+    "installation_proxy",
+    "tcp",
+    "heartbeat",
+    "diagnostics_relay",
+] }
+plist = "1"
+tokio = { version = "1", features = ["rt", "macros", "sync", "time", "net", "fs"] }
+# Ring only: ureq's default also builds aws-lc, and rustls panics when it has two providers to pick from.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+uuid = { version = "1", features = ["v4"] }
+mdns-sd = "0.23.1"

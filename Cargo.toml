@@ -1,0 +1,21 @@
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/link", "crates/video", "crates/audio", "crates/ui", "crates/app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+anyhow = "1"
+windows = "0.62"
+windows-core = "0.62"
+mirror-core = { path = "crates/core" }
+mirror-link = { path = "crates/link" }
+mirror-video = { path = "crates/video" }
+mirror-audio = { path = "crates/audio" }
+mirror-ui = { path = "crates/ui" }
+
+[profile.release]
+lto = "thin"
+strip = true

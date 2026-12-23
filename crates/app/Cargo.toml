@@ -1,0 +1,19 @@
+[package]
+name = "mirror-app"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+mirror-core.workspace = true
+mirror-link.workspace = true
+mirror-video.workspace = true
+mirror-audio.workspace = true
+mirror-ui.workspace = true
+
+[[bin]]
+name = "squircast"
+path = "src/main.rs"
+
+[build-dependencies]
+winresource = "0.1"

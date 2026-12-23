@@ -1,0 +1,17 @@
+[package]
+name = "mirror-audio"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+windows = { workspace = true, features = [
+    "Win32_Media_Audio",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+] }
+fdk-aac = "0.8"
+
+[dev-dependencies]
+fdk-aac-sys = "0.5"
