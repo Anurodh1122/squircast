@@ -154,6 +154,8 @@ Some tests need a desktop session, a graphics device and an audio output, so run
 
 ## Credits
 
+Created and maintained by [Anurodh1122](https://github.com/Anurodh1122).
+
 - [idevice](https://github.com/jkcoxson/idevice) by jkcoxson: the connection to the iPhone (MIT).
 - [iDevBench / iPhone-location-spoofer](https://github.com/YK3D/iPhone-location-spoofer) by YK3D: screen streaming, input and pairing code ported from its MIT-licensed `standalone` part.
 - [iphone-control](https://github.com/Derrors/iphone-control) by Derrors: notes on the developer disk image for iOS 27 (MIT).
