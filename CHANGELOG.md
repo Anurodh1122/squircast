@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.1
+
+- When dimming ends, the brightness goes back to about where it was, not to half.
+
 ## 0.1.0
 
 First release. Tested on an iPhone 16 Pro with iOS 27.2.1 on Windows 11.

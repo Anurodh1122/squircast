@@ -62,6 +62,11 @@ pub fn darker() -> Vec<Step> {
     brightness(0x70).to_vec()
 }
 
+/// One step up.
+pub fn brighter() -> Vec<Step> {
+    brightness(0x6F).to_vec()
+}
+
 /// From the minimum back up to about half.
 pub fn undim() -> Vec<Step> {
     brightness(0x6F).repeat(8)

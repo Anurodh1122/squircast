@@ -10,6 +10,7 @@ use std::rc::Rc;
 pub struct Mark {
     file: Option<PathBuf>,
     on: Cell<bool>,
+    value: Cell<Option<f64>>,
 }
 
 impl Mark {
@@ -18,7 +19,26 @@ impl Mark {
         let safe = !udid.is_empty() && udid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
         let file = folder.filter(|_| safe).map(|f| f.join(format!("{what}-{udid}")));
         let on = Cell::new(file.as_ref().is_some_and(|f| f.exists()));
-        Self { file, on }
+        let value = file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()?.parse().ok());
+        Self { file, on, value: Cell::new(value) }
+    }
+
+    /// How it was before the change, if that was known.
+    pub fn before(&self) -> Option<f64> {
+        self.value.get()
+    }
+
+    /// Marks the change and remembers how it was before. While it is on, the first answer stays.
+    pub fn set_from(&self, before: Option<f64>) -> std::io::Result<()> {
+        if self.on.get() {
+            return Ok(());
+        }
+        self.value.set(before);
+        self.set(true)?;
+        match (before, self.file.as_ref()) {
+            (Some(v), Some(file)) => std::fs::write(file, v.to_string()),
+            _ => Ok(()),
+        }
     }
 
     pub fn get(&self) -> bool {
@@ -29,6 +49,9 @@ impl Mark {
     pub fn set(&self, on: bool) -> std::io::Result<()> {
         if self.on.replace(on) == on {
             return Ok(());
+        }
+        if !on {
+            self.value.set(None);
         }
         let file = self.file.as_ref().ok_or(std::io::ErrorKind::NotFound)?;
         if on {
@@ -95,6 +118,20 @@ mod tests {
         first.follow_in(Some(&folder), "0000-A");
         first.muted.set(false).unwrap();
         assert!(!of("0000-A").muted.get());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn the_level_from_before_dimming_is_remembered() {
+        let folder = std::env::temp_dir().join(format!("iphone-mirror-level-{}", std::process::id()));
+        let load = || Mark::load(Some(&folder), "dimmed", "0000-A");
+        let mark = load();
+        mark.set_from(Some(0.59)).unwrap();
+        mark.set_from(Some(0.0)).unwrap();
+        assert_eq!(mark.before(), Some(0.59), "dimming again keeps the first");
+        assert_eq!(load().before(), Some(0.59), "the app was started again");
+        mark.set(false).unwrap();
+        assert_eq!((mark.before(), load().before()), (None, None));
         std::fs::remove_dir_all(folder).unwrap();
     }
 

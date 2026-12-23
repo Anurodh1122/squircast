@@ -458,7 +458,7 @@ async fn session(
     });
     let busy = leave.get().is_some_and(|l| l.lock || prefs.marks.dimmed.get() || prefs.marks.muted.get() || prefs.dim);
     drop(input_tx);
-    let wait = Duration::from_millis(if busy { 2500 } else { 500 });
+    let wait = Duration::from_millis(if busy { 3500 } else { 500 });
     if tokio::time::timeout(wait, &mut controls).await.is_err() {
         controls.abort();
     }
@@ -786,6 +786,13 @@ impl Controls {
                 self.dimmer.release().await;
                 // Nothing to undo if we never dimmed.
                 if self.indigo.is_none() || !self.dimmer.dimmed.get() {
+                    return Ok(());
+                }
+                if let Some(before) = self.dimmer.dimmed.before()
+                    && let Some(i) = self.indigo.as_mut()
+                    && quiet::restore(i, &mut self.adapter, &mut self.hs, before).await?
+                {
+                    self.dimmer.mark(false);
                     return Ok(());
                 }
                 // Read now: iOS or a hand on the phone may have changed it since.

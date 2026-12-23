@@ -66,6 +66,13 @@ impl Dimmer {
         }
     }
 
+    /// Before a press: the first one since the last restore remembers the level.
+    fn darkening(&self, before: Option<f64>) {
+        if let Err(e) = self.dimmed.set_from(before) {
+            eprintln!("link: dimming not remembered: {e}");
+        }
+    }
+
     /// Stops dimming; returns once no press is under way.
     pub async fn release(&self) {
         self.want.set(false);
@@ -79,6 +86,29 @@ impl Dimmer {
 /// has done it already ends at full brightness, which the phone then learns and insists on.
 pub fn still_dim(level: Option<f64>) -> bool {
     level.is_none_or(|l| l <= DARK)
+}
+
+/// Readings this close are the same level.
+const SAME: f64 = 0.012;
+
+/// Presses to send in one run: a started sixteenth counts, as some steps are smaller than that.
+/// Positive is brighter.
+fn first_presses(target: f64, level: f64) -> i32 {
+    let off = target - level;
+    (((off.abs() - SAME).max(0.0) * FULL as f64).ceil()).copysign(off) as i32
+}
+
+/// Presses the brightness back towards `target` in one run, without checking afterwards: it may
+/// land a little off. `false`: the level cannot be read and nothing was pressed.
+pub async fn restore(buttons: &mut Indigo, adapter: &mut AdapterHandle, hs: &mut RsdHandshake, target: f64) -> Result<bool, IdeviceError> {
+    let Some(from) = Reader::default().level(adapter, hs).await else { return Ok(false) };
+    let presses = first_presses(target, from);
+    for _ in 0..presses.unsigned_abs() {
+        let step = if presses > 0 { control::brighter() } else { control::darker() };
+        within(press(buttons, step)).await.ok_or(IdeviceError::Socket(std::io::ErrorKind::TimedOut.into()))?;
+    }
+    eprintln!("link: brightness {from:.2} -> {target:.2}, {presses} presses");
+    Ok(true)
 }
 
 /// When the screen lit up and when we last dimmed it.
@@ -220,7 +250,7 @@ pub async fn keep_dim(dimmer: Dimmer, dark: Rc<Cell<bool>>, mut adapter: Adapter
                     failed = true;
                     break;
                 }
-                dimmer.mark(true);
+                dimmer.darkening(level);
                 dimmer.level.set(None);
                 dimmer.pressing.set(true);
                 let pressed = within(press(b, control::darker())).await;
@@ -296,6 +326,16 @@ mod tests {
         assert!(still_dim(Some(0.0)));
         assert!(!still_dim(Some(0.59)));
         assert!(still_dim(None), "unknown: better too bright than left dark");
+    }
+
+    #[test]
+    fn the_brightness_is_pressed_back_to_where_it_was() {
+        // Levels read on the phone after each press up from dark: the last step is a smaller one.
+        let grid = [0.0074, 0.068, 0.128, 0.188, 0.250, 0.286, 0.34, 0.40];
+        for (n, &target) in grid.iter().enumerate() {
+            assert_eq!(first_presses(target, grid[0]) as usize, n, "one run reaches {target}");
+        }
+        assert_eq!(first_presses(0.33, 0.9), -9);
     }
 
     #[test]

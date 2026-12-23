@@ -104,7 +104,7 @@ Tick these in the window menu or the tray menu:
 
 | Option | Default | What it does |
 |---|---|---|
-| Dim iPhone while mirroring | Off | Turns the phone's brightness down; on close sets it to about half. |
+| Dim iPhone while mirroring | Off | Turns the phone's brightness down; on close puts it back to about where it was. |
 | Lock iPhone when closing | Off | Locks the phone when you quit or turn SquirCast off, and when the PC goes to sleep. |
 | Always on top | Off | Keeps the window above others. |
 | Silence iPhone while mirroring | On | Mutes the phone itself; unmutes when you quit or turn SquirCast off. After PC sleep it stays muted until then. |
@@ -127,7 +127,7 @@ The log is `%LOCALAPPDATA%\squircast\log` (the run before it is `log.old`).
 ### Known limits
 
 - **HEVC Video Extensions are required.** Without them there is no picture.
-- **Dimming** works by pressing the phone's brightness keys. The screen can flash or brighten, mostly because auto-brightness raises it again; SquirCast then dims it again. It does not restore your exact earlier brightness.
+- **Dimming** works by pressing the phone's brightness keys. The screen can flash or brighten, mostly because auto-brightness raises it again; SquirCast then dims it again. When it ends, the brightness goes back to within one step of where it was; if the phone does not report its level, to about half.
 - **Silencing uses the phone's Mute key**, which toggles. If you change mute on the phone while connected, it can get out of step and end up the wrong way round. Press Mute once on the phone, or turn the option off.
 - **Lip sync** between sound and picture can be slightly off, especially after a stall or on weak Wi-Fi. It has not been measured.
 - Wi-Fi is less smooth than the cable on a weak network.
