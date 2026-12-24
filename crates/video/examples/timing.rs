@@ -1,7 +1,7 @@
 //! Prints the time each access unit takes to decode, including the GPU finishing.
 //! `cargo run --release -p mirror-video --example timing [file.h265]`
 
-use mirror_video::{Decoder, create_device};
+use mirror_video::{Codec, Decoder, create_device};
 use std::time::Instant;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
@@ -19,7 +19,7 @@ fn main() -> anyhow::Result<()> {
     starts.push(data.len());
 
     let (device, context) = create_device(None)?;
-    let mut decoder = Decoder::new(&device)?;
+    let mut decoder = Decoder::new(&device, Codec::Hevc)?;
     let adapter = unsafe { device.cast::<IDXGIDevice>()?.GetAdapter()?.GetDesc()? };
     println!(
         "GPU: {}",

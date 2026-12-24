@@ -7,7 +7,9 @@ use std::path::Path;
 use std::time::Duration;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, SetStdHandle};
+use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
 use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::core::w;
 
 /// An app left in the tray for weeks must not fill the disk.
 const LARGEST: u64 = 2 << 20;
@@ -58,6 +60,17 @@ fn is_mark(name: &str) -> bool {
     name.starts_with("muted-") || name.starts_with("dimmed-")
 }
 
+fn windows_build() -> Option<String> {
+    let mut text = [0u16; 32];
+    let mut bytes = size_of_val(&text) as u32;
+    let key = w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion");
+    let read = unsafe {
+        RegGetValueW(HKEY_LOCAL_MACHINE, key, w!("CurrentBuildNumber"), RRF_RT_REG_SZ, None, Some(text.as_mut_ptr().cast()), Some(&mut bytes))
+    };
+    read.ok().ok()?;
+    Some(String::from_utf16_lossy(&text).trim_end_matches('\0').to_string())
+}
+
 /// Sends error output (and panics) to the file, unless it already goes somewhere.
 pub fn log_to_file(version: &str) {
     unsafe {
@@ -70,6 +83,7 @@ pub fn log_to_file(version: &str) {
         let _ = writeln!(file, "squircast {version}, {}-{:02}-{:02} {:02}:{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute);
         // Open until the process ends.
         let _ = SetStdHandle(STD_ERROR_HANDLE, HANDLE(file.into_raw_handle()));
+        eprintln!("Windows build {}", windows_build().unwrap_or_default());
         std::thread::spawn(move || {
             loop {
                 std::thread::sleep(Duration::from_secs(3600));
@@ -82,6 +96,11 @@ pub fn log_to_file(version: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_windows_build_is_read() {
+        assert!(windows_build().unwrap().parse::<u32>().unwrap() >= 19041);
+    }
 
     #[test]
     fn the_old_data_folder_is_moved_once() {

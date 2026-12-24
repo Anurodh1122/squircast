@@ -34,14 +34,14 @@ One setup only: **iPhone 16 Pro, iOS 27.2.1, Windows 11**.
 
 - It needs iOS 27 or newer. Older iOS versions will not work.
 - Other iPhones, other iOS 27 versions, iPad and Windows 10 are **untested**. Other screen sizes are handled in code but were not tried on a real device.
-- The PC needs a graphics card that can decode HEVC video.
+- The PC needs a graphics card that can decode HEVC or H.264 video.
 
 ## Setup (once)
 
 On the PC, from the Microsoft Store:
 
 1. Install **Apple Devices** and open it once.
-2. Install **HEVC Video Extensions**.
+2. Recommended: install **HEVC Video Extensions**. Without it SquirCast asks the iPhone for H.264, which Windows can decode itself.
 
 On the iPhone:
 
@@ -118,15 +118,17 @@ The log is `%LOCALAPPDATA%\squircast\log` (the run before it is `log.old`).
 
 | Problem | Try |
 |---|---|
+| A message about media playback parts (Windows N editions) | Add "Media Feature Pack" in Settings > System > Optional features, then restart. |
 | "Cannot reach the Apple device service" | Install Apple Devices and open it once. |
-| Message about HEVC or the video decoder | Install HEVC Video Extensions, update the graphics driver, restart SquirCast. |
+| Message about the video decoder | Install HEVC Video Extensions, update the graphics driver, restart SquirCast. |
 | Stays on "Searching for iPhone" | Unlock the phone. Use the cable. For Wi-Fi, check both are on the same network and the first cable connection was done. |
 | "Could not prepare your iPhone" | Unlock it, check Developer Mode, check the Internet connection. The preparation is repeated after every phone restart. |
 | Trust was refused | Unplug, plug in again and tap Trust. |
 
 ### Known limits
 
-- **HEVC Video Extensions are required.** Without them there is no picture.
+- **Without HEVC Video Extensions** the picture comes as H.264. This is newer and less tried than HEVC.
+- Until the PC and the iPhone are set up, the window lists what is there and what is missing.
 - **Dimming** works by pressing the phone's brightness keys. The screen can flash or brighten, mostly because auto-brightness raises it again; SquirCast then dims it again. When it ends, the brightness goes back to within one step of where it was; if the phone does not report its level, to about half.
 - **Silencing uses the phone's Mute key**, which toggles. If you change mute on the phone while connected, it can get out of step and end up the wrong way round. Press Mute once on the phone, or turn the option off.
 - **Lip sync** between sound and picture can be slightly off, especially after a stall or on weak Wi-Fi. It has not been measured.

@@ -22,7 +22,7 @@ use idevice::{
     rsd::RsdHandshake,
     tcp::handle::AdapterHandle,
 };
-use mirror_core::{Button, Input, LinkEvent, LinkState, Phase};
+use mirror_core::{Button, Input, LinkEvent, LinkState, Need, Phase};
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -61,7 +61,7 @@ fn backoff(failures: u32) -> Duration {
 fn retry(problem: &Problem, failures: u32) -> (Duration, u32) {
     match problem {
         Problem::NoPhone => (backoff(0), 0),
-        Problem::Failed(_) => (backoff(failures), failures + 1),
+        Problem::Failed(_) | Problem::Blocked(..) => (backoff(failures), failures + 1),
     }
 }
 
@@ -69,6 +69,27 @@ fn retry(problem: &Problem, failures: u32) -> (Duration, u32) {
 /// "Connecting" or "Streaming" replaced it in between.
 fn news(shown: &LinkState, now: LinkState, replaced: bool) -> Option<LinkState> {
     (replaced || *shown != now).then_some(now)
+}
+
+/// A bug met while connected (an answer no phone had given before) ends that session only: without
+/// this it ends the connection thread, and the window waits for ever.
+async fn caught<T>(session: impl Future<Output = Result<T, Problem>>) -> Result<T, Problem> {
+    let mut session = std::pin::pin!(session);
+    std::future::poll_fn(|cx| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| session.as_mut().poll(cx)))
+            .unwrap_or_else(|_| std::task::Poll::Ready(Err(lost())))
+    })
+    .await
+}
+
+/// The side tasks of a session, stopped with it however it ends.
+#[derive(Default)]
+struct Tasks(Vec<tokio::task::JoinHandle<()>>);
+
+impl Drop for Tasks {
+    fn drop(&mut self) {
+        self.0.iter().for_each(|t| t.abort());
+    }
 }
 
 /// A device call that never answers must not stall the reconnect loop.
@@ -95,6 +116,8 @@ struct Prefs {
     dim: bool,
     silent: bool,
     lock: bool,
+    /// Ask for H.264: this PC cannot decode HEVC. Set once, at the start.
+    h264: bool,
     /// What we changed on the connected phone.
     marks: Marks,
 }
@@ -114,12 +137,12 @@ impl Prefs {
 
 /// Connects again and again until the `Link` is dropped. `parked` hears when a session has ended
 /// because the PC goes to sleep.
-pub async fn run(events: Events, mut input: Inbox, parked: Sender<()>) {
+pub async fn run(events: Events, mut input: Inbox, parked: Sender<()>, h264: bool) {
     let started = Instant::now();
     let mut failures = 0;
     let mut shown = LinkState::Searching;
     state(&events, shown.clone());
-    let mut prefs = Prefs::default();
+    let mut prefs = Prefs { h264, ..Prefs::default() };
     loop {
         if input.paused() {
             shown = LinkState::Searching;
@@ -139,7 +162,7 @@ pub async fn run(events: Events, mut input: Inbox, parked: Sender<()>) {
         let (mut replaced, mut streamed) = (false, false);
         // A retry keeps the failure text on screen instead of flashing "Connecting".
         let quiet = matches!(shown, LinkState::Failed(_));
-        let problem = match session(&events, &mut input, &mut prefs, started, quiet, &mut replaced, &mut streamed).await {
+        let problem = match caught(session(&events, &mut input, &mut prefs, started, quiet, &mut replaced, &mut streamed)).await {
             Ok(End::Closed) => continue,
             Err(p) => p,
         };
@@ -149,8 +172,18 @@ pub async fn run(events: Events, mut input: Inbox, parked: Sender<()>) {
         let (pause, next) = retry(&problem, failures);
         failures = next;
         let now = match problem {
-            Problem::NoPhone => LinkState::Searching,
-            Problem::Failed(why) => LinkState::Failed(why),
+            Problem::NoPhone => {
+                let _ = events.send(LinkEvent::Need(Need::Phone));
+                LinkState::Searching
+            }
+            Problem::Failed(why) => {
+                let _ = events.send(LinkEvent::Need(Need::Other));
+                LinkState::Failed(why)
+            }
+            Problem::Blocked(need, why) => {
+                let _ = events.send(LinkEvent::Need(need));
+                LinkState::Failed(why)
+            }
         };
         if let Some(now) = news(&shown, now, replaced) {
             state(&events, now.clone());
@@ -231,7 +264,7 @@ fn major(version: &str) -> u32 {
     version.split('.').next().and_then(|x| x.parse().ok()).unwrap_or(0)
 }
 
-async fn connect(events: &Events, phone: &device::Phone, starting: &Cell<bool>) -> Result<Live, Problem> {
+async fn connect(events: &Events, phone: &device::Phone, starting: &Cell<bool>, h264: bool) -> Result<Live, Problem> {
     within(60, async { Ok::<_, Problem>(device::ensure_paired(phone).await) }).await??;
     let provider = &*phone.provider;
     let pairing = within(10, provider.get_pairing_file()).await?;
@@ -239,13 +272,16 @@ async fn connect(events: &Events, phone: &device::Phone, starting: &Cell<bool>) 
     within(10, ld.start_session(&pairing)).await?;
     let version = within(10, ld.get_value(Some("ProductVersion"), None)).await?;
     let version = version.as_string().unwrap_or_default().to_string();
+    // For reports from other PCs: the model and system, never the name.
+    let model = within(10, ld.get_value(Some("ProductType"), None)).await.ok();
+    eprintln!("link: {} with iOS {version}", model.as_ref().and_then(|m| m.as_string()).unwrap_or("unknown model"));
     if let Ok(name) = within(10, ld.get_value(Some("DeviceName"), None)).await
         && let Some(name) = name.as_string().map(String::from) {
         let _ = events.send(LinkEvent::DeviceName(name));
     }
     drop(ld);
     if major(&version) < 27 {
-        return Err(format!("Mirroring needs iOS 27 or newer. This iPhone has iOS {version}.").into());
+        return Err(Problem::Blocked(Need::Ios, format!("Mirroring needs iOS 27 or newer. This iPhone has iOS {version}.")));
     }
 
     let open = || within(30, async { Ok::<_, Problem>(tunnel(provider).await) });
@@ -260,7 +296,10 @@ async fn connect(events: &Events, phone: &device::Phone, starting: &Cell<bool>) 
     if !hs.services.contains_key(SCREEN_SERVICE) {
         // The first time this downloads the image, so it may take long.
         let first = || { let _ = events.send(LinkEvent::Notice("Preparing your iPhone (first time only)".into())); };
-        within(900, ddi::ensure(&mut adapter, &mut hs, first)).await?;
+        within(900, ddi::ensure(&mut adapter, &mut hs, first)).await.map_err(|p| match p {
+            Problem::Failed(why) => Problem::Blocked(Need::Image, why),
+            other => other,
+        })?;
         // A fresh handshake lists the services the image added.
         (adapter, hs) = open().await??;
     }
@@ -291,7 +330,11 @@ async fn connect(events: &Events, phone: &device::Phone, starting: &Cell<bool>) 
     let answer = within(20, async { Ok::<_, Problem>(display.start_media_stream(params).await) }).await?;
     let a = stream_config(&answer.map_err(|e| start_error("sound", e))?);
     let our_ssrc = uuid::Uuid::new_v4().as_u128() as u32;
-    let offer = build_screen_video_offer(&call_id(), &call_info, our_ssrc)?;
+    let mut offer = build_screen_video_offer(&call_id(), &call_info, our_ssrc)?;
+    if h264 {
+        // Should the offer ever look different, HEVC is asked for as before.
+        offer = crate::offer::h264_only(&offer).unwrap_or(offer);
+    }
     // Display 1 is the built-in screen.
     let params = build_start_video_parameters(&host, video.local_port(), &peer, 50001, offer, CLIENT_FEATURES, 1, session_id);
     let answer = within(20, async { Ok::<_, Problem>(display.start_media_stream(params).await) }).await;
@@ -370,6 +413,8 @@ async fn session(
     let starting = Cell::new(false);
     let mut beat = None;
     let mut found = None;
+    let mut wifi = false;
+    let h264 = prefs.h264;
     let mut live = {
         let setup = async {
             let mut provider = within(30, async { Ok::<_, Problem>(device::find().await) }).await??;
@@ -378,10 +423,11 @@ async fn session(
                 *replaced = true;
             }
             if let Some(other) = provider.beat.take() {
+                wifi = true;
                 beat = Some(Beat(tokio::task::spawn_local(device::heartbeat(other))));
             }
             found = Some(provider.udid.clone());
-            connect(events, &provider, &starting).await
+            connect(events, &provider, &starting, h264).await
         };
         tokio::pin!(setup);
         loop {
@@ -409,13 +455,14 @@ async fn session(
         crate::wifi::remember(&udid, None);
         prefs.marks.follow(&udid);
     }
+    let _ = events.send(LinkEvent::Via { wifi, h264 });
     let rotation = Rc::new(Cell::new(0u16));
     let dark = Rc::new(Cell::new(false));
     let lit = Rc::new(Cell::new(false));
     let _ = events.send(LinkEvent::Rotation(0));
     let (input_tx, input_rx) = unbounded_channel();
     // Each side service has its own task, so none of them can hold up the picture.
-    let mut tasks = Vec::new();
+    let mut tasks = Tasks::default();
     let (adapter, hs) = (&mut live.adapter, &mut live.hs);
     // Touch and buttons are refused until the phone has matched them to the new stream.
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -440,11 +487,11 @@ async fn session(
         opened: Instant::now(),
     };
     controls.reopen().await;
-    tasks.push(tokio::task::spawn_local(follow_display(events.clone(), rotation, dark.clone(), lit, adapter.clone(), hs.clone())));
-    tasks.push(tokio::task::spawn_local(quiet::keep_dim(dimmer, dark.clone(), adapter.clone(), hs.clone())));
+    tasks.0.push(tokio::task::spawn_local(follow_display(events.clone(), rotation, dark.clone(), lit, adapter.clone(), hs.clone())));
+    tasks.0.push(tokio::task::spawn_local(quiet::keep_dim(dimmer, dark.clone(), adapter.clone(), hs.clone())));
     if let Ok(watcher) = within(5, Pasteboard::connect_rsd(adapter, hs)).await {
         let watch = clipboard::watch(watcher, adapter.clone(), hs.clone(), controls.pasted.clone(), events.clone());
-        tasks.push(tokio::task::spawn_local(watch));
+        tasks.0.push(tokio::task::spawn_local(watch));
     }
     let mut controls = tokio::task::spawn_local(controls.run(input_rx));
 
@@ -462,7 +509,7 @@ async fn session(
     if tokio::time::timeout(wait, &mut controls).await.is_err() {
         controls.abort();
     }
-    tasks.iter().for_each(|t| t.abort());
+    drop(tasks);
     stop_streams(&mut live.adapter, &mut live.hs).await;
     result
 }
@@ -482,7 +529,7 @@ async fn receive(
     let (v_port, v_ours, v_phone) = live.v;
     let (a_port, a_ours, a_phone) = live.a;
     let (video, audio) = (&live.video, &live.audio);
-    let mut depack = hevc::Depacketizer::new();
+    let mut depack = if prefs.h264 { hevc::Depacketizer::h264() } else { hevc::Depacketizer::new() };
     let (mut v_seq, mut a_seq) = (SeqCounter::default(), SeqCounter::default());
     let mut last_request: Option<Instant> = None;
     let (mut fir_seq, mut want_key, mut requests) = (0u8, false, 0u32);
@@ -1031,6 +1078,19 @@ mod tests {
     }
 
     #[test]
+    fn a_bug_in_a_session_does_not_end_the_connection_thread() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        rt.block_on(async {
+            let bug = caught::<()>(async {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                panic!("an answer nobody expected");
+            });
+            assert!(matches!(bug.await, Err(Problem::Failed(_))));
+            assert!(matches!(caught(async { Ok::<_, Problem>(1) }).await, Ok(1)));
+        });
+    }
+
+    #[test]
     fn a_missing_phone_is_looked_for_every_second() {
         assert_eq!(retry(&Problem::NoPhone, 9), (Duration::from_secs(1), 0));
         assert_eq!(retry(&Problem::Failed(String::new()), 9), (Duration::from_secs(5), 10));
@@ -1139,7 +1199,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(300));
             tx.send(crate::inbox::Msg::Close).unwrap();
         });
-        rt.block_on(run(events, Inbox::new(rx, true), parked_tx));
+        rt.block_on(run(events, Inbox::new(rx, true), parked_tx, false));
         close.join().unwrap();
         assert!(parked.try_recv().is_ok());
         let states: Vec<LinkEvent> = seen.try_iter().collect();

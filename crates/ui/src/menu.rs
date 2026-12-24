@@ -44,9 +44,12 @@ fn pick(id: usize) -> Option<Pick> {
 }
 
 /// Shows the menu at a window position; returns the clicked line.
-pub fn show(hwnd: HWND, x: f32, y: f32, on: [bool; 4]) -> Option<Pick> {
+pub fn show(hwnd: HWND, x: f32, y: f32, on: [bool; 4], status: &str) -> Option<Pick> {
     unsafe {
         let menu = CreatePopupMenu().ok()?;
+        let line: Vec<u16> = status.encode_utf16().chain([0]).collect();
+        let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(line.as_ptr()));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         for (n, (what, how, key)) in SHORTCUTS.iter().enumerate() {
             if what.is_empty() {
                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);

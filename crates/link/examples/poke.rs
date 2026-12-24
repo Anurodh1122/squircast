@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 fn main() -> std::io::Result<()> {
     let dir = std::path::PathBuf::from(std::env::args().nth(1).unwrap_or_else(|| ".".into()));
-    let link = mirror_link::start(false);
+    let link = mirror_link::start(false, false);
     let mut video = Vec::new();
 
     let end = Instant::now() + Duration::from_secs(60);

@@ -141,7 +141,7 @@ begin
      not RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\Apple Mobile Device Service') then
     Missing := Missing + '- Apple Devices app (Microsoft Store). SquirCast reaches the iPhone through it.' + #13#10;
   if not PackageInstalled('Microsoft.HEVCVideoExtension') then
-    Missing := Missing + '- HEVC Video Extensions (Microsoft Store). Windows needs it to show the iPhone screen.' + #13#10;
+    Missing := Missing + '- HEVC Video Extensions (Microsoft Store), recommended. Without it SquirCast asks the iPhone for H.264 instead.' + #13#10;
   if Missing <> '' then
     SuppressibleMsgBox('SquirCast also needs the following, which was not found on this PC:' + #13#10#13#10 +
       Missing + #13#10 + 'Setup will continue. Install it before you start SquirCast.', mbInformation, MB_OK, IDOK);

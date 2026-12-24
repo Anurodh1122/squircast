@@ -1,4 +1,4 @@
-use mirror_video::{Decoder, Frame, create_device};
+use mirror_video::{Codec, Decoder, Frame, create_device};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
 
@@ -45,7 +45,7 @@ fn play(decoder: &mut Decoder, clip: &[u8], width: u32, height: u32) {
 #[test]
 fn portrait_and_size_changes() {
     let (device, _context) = create_device(None).unwrap();
-    let mut decoder = Decoder::new(&device).unwrap();
+    let mut decoder = Decoder::new(&device, Codec::Hevc).unwrap();
     play(&mut decoder, SMALL, 590, 1280);
     play(&mut decoder, LARGE, 1206, 2622);
     play(&mut decoder, SMALL, 590, 1280);
@@ -54,7 +54,7 @@ fn portrait_and_size_changes() {
 #[test]
 fn starts_only_on_a_key_frame() {
     let (device, _context) = create_device(None).unwrap();
-    let mut decoder = Decoder::new(&device).unwrap();
+    let mut decoder = Decoder::new(&device, Codec::Hevc).unwrap();
     let units = units(SMALL);
     let mut asked = 0;
     for i in 0..60 {
@@ -70,7 +70,7 @@ fn starts_only_on_a_key_frame() {
 #[test]
 fn recovers_after_garbage() {
     let (device, _context) = create_device(None).unwrap();
-    let mut decoder = Decoder::new(&device).unwrap();
+    let mut decoder = Decoder::new(&device, Codec::Hevc).unwrap();
     let units = units(SMALL);
     assert!(decoder.decode(units[0], 0).unwrap().is_some());
     let junk: Vec<u8> = [0, 0, 0, 1, 0x02, 0x01]

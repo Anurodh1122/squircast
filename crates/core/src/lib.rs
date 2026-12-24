@@ -63,10 +63,29 @@ pub enum LinkState {
     Failed(String),
 }
 
+/// What a connection could not get past, for the setup list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Need {
+    /// The Apple device service on the PC.
+    Service,
+    Phone,
+    Trust,
+    Ios,
+    DeveloperMode,
+    /// The developer disk image on the phone.
+    Image,
+    /// Something the list has no line for: its own message is shown instead.
+    Other,
+}
+
 /// Phone -> app.
 #[derive(Debug, Clone)]
 pub enum LinkEvent {
     State(LinkState),
+    /// Comes before the state that reports it.
+    Need(Need),
+    /// How the phone of the stream is reached.
+    Via { wifi: bool, h264: bool },
     DeviceName(String),
     /// One HEVC access unit, Annex B, with parameter sets in front of key frames.
     Video { data: Vec<u8>, keyframe: bool, pts_us: u64 },

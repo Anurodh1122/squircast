@@ -1,4 +1,4 @@
-//! RTP/HEVC (RFC 7798) to Annex B access units.
+//! RTP/HEVC (RFC 7798) or RTP/H.264 (RFC 6184) to Annex B access units.
 //! Ported from iDevBench `standalone/src/screen/hevc.rs` (MIT, see THIRD_PARTY.md).
 
 const NAL_VPS: u8 = 32;
@@ -17,6 +17,16 @@ fn nal_type(nal: &[u8]) -> u8 {
     nal.first().map(|b| (b >> 1) & 0x3f).unwrap_or(0xff)
 }
 
+/// The footer Apple ends H.264 slices (types 1 to 5) with.
+const APPLE_H264_FOOTER: [u8; 10] = [0x00, 0x00, 0x03, 0x00, 0x00, 0x04, 0xb6, 0x0a, 0x40, 0x02];
+
+fn strip_footer_h264(mut nal: Vec<u8>) -> Vec<u8> {
+    if nal.first().is_some_and(|b| (1..=5).contains(&(b & 0x1f))) && nal.ends_with(&APPLE_H264_FOOTER) {
+        nal.truncate(nal.len() - APPLE_H264_FOOTER.len());
+    }
+    nal
+}
+
 fn strip_footer(mut nal: Vec<u8>) -> Vec<u8> {
     if nal_type(&nal) <= 31 && nal.ends_with(&APPLE_SLICE_FOOTER) {
         nal.truncate(nal.len() - APPLE_SLICE_FOOTER.len());
@@ -24,7 +34,27 @@ fn strip_footer(mut nal: Vec<u8>) -> Vec<u8> {
     nal
 }
 
-/// One frame in Annex B; key frames start with VPS, SPS and PPS.
+/// The phone's H.264 parameter sets come in a packet of its own: an `avc1` sample description with
+/// an `avcC` box (ISO 14496-15). Returns the first SPS and PPS.
+fn avc_config(payload: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let at = payload.windows(4).position(|w| w == b"avcC")? + 4;
+    let mut rest = payload.get(at + 5..)?;
+    let mut set = |mask: u8| {
+        let (&count, after) = rest.split_first()?;
+        let mut first = None;
+        rest = after;
+        for _ in 0..count & mask {
+            let n = usize::from(u16::from_be_bytes([*rest.first()?, *rest.get(1)?]));
+            let nal = rest.get(2..2 + n)?;
+            first.get_or_insert_with(|| nal.to_vec());
+            rest = &rest[2 + n..];
+        }
+        first
+    };
+    Some((set(0x1f)?, set(0xff)?))
+}
+
+/// One frame in Annex B; key frames start with the parameter sets.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AccessUnit {
     pub rtp_ts: u32,
@@ -41,6 +71,7 @@ pub struct Depacketizer {
     cur_key: bool,
     /// A packet was lost: frames are held back until the next key frame.
     pub waiting_for_key: bool,
+    h264: bool,
     vps: Option<Vec<u8>>,
     sps: Option<Vec<u8>>,
     pps: Option<Vec<u8>>,
@@ -49,6 +80,63 @@ pub struct Depacketizer {
 impl Depacketizer {
     pub fn new() -> Self {
         Self { waiting_for_key: true, ..Default::default() }
+    }
+
+    pub fn h264() -> Self {
+        Self { h264: true, ..Self::new() }
+    }
+
+    fn push_h264(&mut self, payload: &[u8]) {
+        // The forbidden bit is never set in a NAL unit: this is Apple's configuration packet.
+        if payload[0] & 0x80 != 0 {
+            if let Some((sps, pps)) = avc_config(payload) {
+                (self.sps, self.pps) = (Some(crate::sps::in_order(&sps)), Some(pps));
+            }
+            return;
+        }
+        match payload[0] & 0x1f {
+            // STAP-A: several units, each with its length.
+            24 => {
+                let mut i = 1;
+                while i + 2 <= payload.len() {
+                    let n = usize::from(u16::from_be_bytes([payload[i], payload[i + 1]]));
+                    i += 2;
+                    if n == 0 || i + n > payload.len() {
+                        break;
+                    }
+                    self.add_h264(strip_footer_h264(payload[i..i + n].to_vec()));
+                    i += n;
+                }
+            }
+            // FU-A: one unit in pieces.
+            28 => {
+                let h = payload[1];
+                if h & 0x80 != 0 {
+                    let mut nal = vec![(payload[0] & 0xe0) | (h & 0x1f)];
+                    nal.extend_from_slice(&payload[2..]);
+                    self.fu = Some(nal);
+                } else if let Some(buf) = self.fu.as_mut() {
+                    buf.extend_from_slice(&payload[2..]);
+                }
+                if h & 0x40 != 0
+                    && let Some(nal) = self.fu.take() {
+                        self.add_h264(strip_footer_h264(nal));
+                    }
+            }
+            _ => self.add_h264(strip_footer_h264(payload.to_vec())),
+        }
+    }
+
+    fn add_h264(&mut self, nal: Vec<u8>) {
+        match nal.first().map(|b| b & 0x1f) {
+            Some(7) => self.sps = Some(crate::sps::in_order(&nal)),
+            Some(8) => self.pps = Some(nal),
+            Some(9) | None => {}
+            Some(t) => {
+                self.cur_key |= t == 5;
+                self.cur.push(nal);
+            }
+        }
     }
 
     /// Feed one RTP packet. Returns the frames it completed (usually zero or one).
@@ -75,6 +163,13 @@ impl Depacketizer {
         self.cur_ts = Some(ts);
 
         if payload.len() < 2 {
+            return done;
+        }
+        if self.h264 {
+            self.push_h264(payload);
+            if marker {
+                self.finish(&mut done);
+            }
             return done;
         }
         match nal_type(payload) {
@@ -139,7 +234,8 @@ impl Depacketizer {
             return;
         }
         let params = match (&self.vps, &self.sps, &self.pps) {
-            (Some(v), Some(s), Some(p)) => Some([v, s, p]),
+            (Some(v), Some(s), Some(p)) => Some(vec![v, s, p]),
+            (None, Some(s), Some(p)) if self.h264 => Some(vec![s, p]),
             _ => None,
         };
         if self.waiting_for_key {
@@ -239,6 +335,34 @@ mod tests {
         let out = d.push(0, 11, false, &nal(1, &[2]));
         assert_eq!((out.len(), out[0].rtp_ts), (1, 10));
         assert!(!d.waiting_for_key);
+    }
+
+    /// The configuration packet as the iPhone sent it (iOS 27.2.1), from `avcC` on.
+    const CONFIG: &[u8] = &[
+        0x92, 0xe6, b'a', b'v', b'c', b'C', 0x01, 0x64, 0x00, 0x33, 0xff, 0xe1, 0x00, 0x11, 0x27, 0x64, 0x00, 0x33,
+        0x4b, 0x04, 0xc5, 0x14, 0x04, 0xc0, 0x14, 0xda, 0x6e, 0x04, 0x04, 0x04, 0x04, 0x01, 0x00, 0x04, 0x28, 0x4a,
+        0xe3, 0xcb, 0x02, 0x00,
+    ];
+
+    #[test]
+    fn h264_takes_its_parameter_sets_from_apples_packet_and_joins_pieces() {
+        let mut d = Depacketizer::h264();
+        assert!(d.push(0, 1, false, CONFIG).is_empty());
+        let (sps, pps) = avc_config(CONFIG).unwrap();
+        assert_eq!((sps.len(), sps[0], pps), (17, 0x27, vec![0x28, 0x4a, 0xe3, 0xcb]));
+        assert!(d.push(1, 1, false, &[0x3c, 0x85, 1, 2]).is_empty());
+        let out = d.push(2, 1, true, &[&[0x3c, 0x45, 3][..], &APPLE_H264_FOOTER].concat());
+        let sps = crate::sps::in_order(&sps);
+        let pps: &[u8] = &[0x28, 0x4a, 0xe3, 0xcb];
+        assert_eq!(out, vec![AccessUnit { rtp_ts: 1, key: true, data: annex_b(&[&sps, pps, &[0x25, 1, 2, 3]]) }]);
+        assert_eq!(d.push(3, 2, true, &[0x21, 9])[0].data, annex_b(&[&[0x21, 9]]));
+        // Cut short anywhere: no panic.
+        for n in 1..CONFIG.len() {
+            let _ = avc_config(&CONFIG[..n]);
+        }
+        for (seq, p) in [&[0x3c_u8][..], &[0x3c, 0x85], &[24, 0xff, 0xff, 1]].iter().enumerate() {
+            d.push(4 + seq as u16, 3, true, p);
+        }
     }
 
     #[test]

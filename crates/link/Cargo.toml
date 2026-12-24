@@ -24,6 +24,7 @@ idevice = { version = "=0.1.68", default-features = false, features = [
     "diagnostics_relay",
 ] }
 plist = "1"
+flate2 = "1"
 tokio = { version = "1", features = ["rt", "macros", "sync", "time", "net", "fs"] }
 # Ring only: ureq's default also builds aws-lc, and rustls panics when it has two providers to pick from.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }

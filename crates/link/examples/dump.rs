@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 fn main() -> std::io::Result<()> {
     let path = std::env::args().nth(1).unwrap_or_else(|| "dump.h265".into());
-    let link = mirror_link::start(false);
+    let link = mirror_link::start(false, std::env::var_os("MIRROR_H264").is_some());
     let mut file: Option<std::fs::File> = None;
     let (mut frames, mut keys, mut bytes, mut audio) = (0u64, 0u64, 0u64, 0u64);
     // Up to 3 minutes for the first picture (the first run downloads the developer disk image).
@@ -27,6 +27,8 @@ fn main() -> std::io::Result<()> {
                 bytes += data.len() as u64;
             }
             Ok(LinkEvent::Audio(_)) => audio += 1,
+            Ok(LinkEvent::Need(n)) => println!("needs: {n:?}"),
+            Ok(LinkEvent::Via { wifi, h264 }) => println!("over Wi-Fi: {wifi}, H.264: {h264}"),
             Ok(LinkEvent::State(s)) => println!("state: {s:?}"),
             Ok(LinkEvent::DeviceName(n)) => println!("device: {n}"),
             Ok(LinkEvent::Rotation(r)) => println!("rotation: {r}"),

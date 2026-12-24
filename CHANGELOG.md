@@ -3,6 +3,14 @@
 ## 0.1.1
 
 - When dimming ends, the brightness goes back to about where it was, not to half.
+- A fault in the phone connection ends that session and connects again, instead of leaving the window waiting.
+- A kept developer disk image that the iPhone refuses (a newer iOS) is downloaded again.
+- With two graphics cards, the one that can decode the video is used.
+- Windows N editions without the Media Feature Pack get a message saying what to install.
+- The log names the Windows build, graphics card, iPhone model and iOS version.
+- A setup list in the window shows what the PC and iPhone still need, and how to get it.
+- HEVC Video Extensions are no longer required: without them the iPhone is asked for H.264.
+- The menu's first line shows USB or Wi-Fi, and HEVC or H.264.
 
 ## 0.1.0
 

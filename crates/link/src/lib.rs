@@ -9,8 +9,10 @@ mod files;
 mod hevc;
 mod inbox;
 mod marks;
+mod offer;
 mod quiet;
 mod session;
+mod sps;
 mod wifi;
 
 use inbox::{Inbox, Msg};
@@ -84,7 +86,8 @@ fn route(input: &UnboundedSender<Msg>, files: &UnboundedSender<std::path::PathBu
 }
 
 /// `off`: turned off from the start, so no phone is looked for until `Control::turn`.
-pub fn start(off: bool) -> Link {
+/// `h264`: ask the phone for H.264, for a PC that cannot decode HEVC.
+pub fn start(off: bool, h264: bool) -> Link {
     use_ring();
     let (event_tx, events) = mpsc::channel();
     let (input_tx, input_rx) = unbounded_channel();
@@ -100,7 +103,7 @@ pub fn start(off: bool) -> Link {
             Ok(rt) => {
                 tokio::task::LocalSet::new().block_on(&rt, async {
                     let files = tokio::task::spawn_local(files::run(thread_events.clone(), files_rx));
-                    session::run(thread_events, Inbox::new(input_rx, off), parked_tx).await;
+                    session::run(thread_events, Inbox::new(input_rx, off), parked_tx, h264).await;
                     // Give a transfer in progress the time to remove its partial file.
                     let _ = tokio::time::timeout(Duration::from_millis(500), files).await;
                 });

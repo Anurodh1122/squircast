@@ -5,7 +5,7 @@ use std::mem::ManuallyDrop;
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
-use windows::Win32::Graphics::Dxgi::IDXGIAdapter;
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory1};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
 use windows_core::{GUID, Interface};
@@ -16,22 +16,61 @@ pub const DEVICE_FLAGS: D3D11_CREATE_DEVICE_FLAG = D3D11_CREATE_DEVICE_FLAG(
 );
 
 /// Creates a D3D11 device (and immediate context) suitable for [`Decoder`], with
-/// multithread protection on. `None` uses the default adapter.
+/// multithread protection on. `None` takes the default adapter, or another one if only that one
+/// can decode the video. A PC without a usable graphics card gets Windows' software renderer, so
+/// that the window can still say what is wrong.
 pub fn create_device(
     adapter: Option<&IDXGIAdapter>,
 ) -> anyhow::Result<(ID3D11Device, ID3D11DeviceContext)> {
-    let driver = if adapter.is_some() {
-        D3D_DRIVER_TYPE_UNKNOWN
-    } else {
-        D3D_DRIVER_TYPE_HARDWARE
-    };
+    if let Some(a) = adapter {
+        return device_on(Some(a), D3D_DRIVER_TYPE_UNKNOWN, DEVICE_FLAGS);
+    }
+    // The others are only made if the default one cannot decode.
+    let others = adapters().into_iter().filter_map(|a| device_on(Some(&a), D3D_DRIVER_TYPE_UNKNOWN, DEVICE_FLAGS).ok());
+    let default = device_on(None, D3D_DRIVER_TYPE_HARDWARE, DEVICE_FLAGS).ok();
+    if let Some(made) = choose(default.into_iter().chain(others), |(d, _)| decodes_hevc(d)) {
+        return Ok(made);
+    }
+    eprintln!("video: no usable graphics card, drawing in software");
+    device_on(None, D3D_DRIVER_TYPE_WARP, D3D11_CREATE_DEVICE_BGRA_SUPPORT)
+}
+
+/// The first one that is able, else the first one.
+fn choose<T>(made: impl Iterator<Item = T>, able: impl Fn(&T) -> bool) -> Option<T> {
+    let mut first = None;
+    for one in made {
+        if able(&one) {
+            return Some(one);
+        }
+        first.get_or_insert(one);
+    }
+    first
+}
+
+fn adapters() -> Vec<IDXGIAdapter> {
+    let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else { return Vec::new() };
+    (0..).map_while(|i| unsafe { factory.EnumAdapters(i) }.ok()).collect()
+}
+
+fn decodes_hevc(device: &ID3D11Device) -> bool {
+    device.cast::<ID3D11VideoDevice>().is_ok_and(|video| {
+        unsafe { video.CheckVideoDecoderFormat(&D3D11_DECODER_PROFILE_HEVC_VLD_MAIN, DXGI_FORMAT_NV12) }
+            .is_ok_and(|b| b.as_bool())
+    })
+}
+
+fn device_on(
+    adapter: Option<&IDXGIAdapter>,
+    driver: D3D_DRIVER_TYPE,
+    flags: D3D11_CREATE_DEVICE_FLAG,
+) -> anyhow::Result<(ID3D11Device, ID3D11DeviceContext)> {
     let (mut device, mut context) = (None, None);
     unsafe {
         D3D11CreateDevice(
             adapter,
             driver,
             Default::default(),
-            DEVICE_FLAGS,
+            flags,
             Some(&[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0]),
             D3D11_SDK_VERSION,
             Some(&mut device),
@@ -50,6 +89,43 @@ fn protect(device: &ID3D11Device) -> anyhow::Result<()> {
     // The return value is only the previous setting.
     let _ = unsafe { mt.SetMultithreadProtected(true) };
     Ok(())
+}
+
+/// What the phone's video is coded in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Codec {
+    Hevc,
+    H264,
+}
+
+impl Codec {
+    fn subtype(self) -> GUID {
+        match self {
+            Codec::Hevc => MFVideoFormat_HEVC,
+            Codec::H264 => MFVideoFormat_H264,
+        }
+    }
+
+    fn profile(self) -> GUID {
+        match self {
+            Codec::Hevc => D3D11_DECODER_PROFILE_HEVC_VLD_MAIN,
+            Codec::H264 => D3D11_DECODER_PROFILE_H264_VLD_NOFGT,
+        }
+    }
+}
+
+/// What to ask the phone for: HEVC, or H.264 if only that can be decoded here. `MIRROR_H264=1`
+/// asks for H.264. Looks on a thread of its own, so the caller's COM is not set up by this.
+pub fn preferred_codec() -> Codec {
+    if std::env::var_os("MIRROR_H264").is_some() {
+        return Codec::H264;
+    }
+    let look = || {
+        let Ok((device, _)) = create_device(None) else { return Codec::Hevc };
+        let can = |c| Decoder::new(&device, c).is_ok();
+        if !can(Codec::Hevc) && can(Codec::H264) { Codec::H264 } else { Codec::Hevc }
+    };
+    std::thread::spawn(look).join().unwrap_or(Codec::Hevc)
 }
 
 /// A decoded NV12 picture living on the caller's D3D11 device.
@@ -81,6 +157,7 @@ pub struct Decoder {
     _manager: IMFDXGIDeviceManager,
     width: u32,
     height: u32,
+    codec: Codec,
     /// Set until a key frame arrives (at start and after an error).
     need_key: bool,
     skipped: u32,
@@ -88,19 +165,19 @@ pub struct Decoder {
 }
 
 impl Decoder {
-    pub fn new(device: &ID3D11Device) -> anyhow::Result<Self> {
+    pub fn new(device: &ID3D11Device, codec: Codec) -> anyhow::Result<Self> {
         unsafe {
             // Fails harmlessly if the thread already has another apartment.
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             MFStartup(MF_VERSION, MFSTARTUP_LITE).context("MFStartup")?;
         }
         // From here on every early return must undo MFStartup.
-        Self::open(device).inspect_err(|_| unsafe {
+        Self::open(device, codec).inspect_err(|_| unsafe {
             let _ = MFShutdown();
         })
     }
 
-    fn open(device: &ID3D11Device) -> anyhow::Result<Self> {
+    fn open(device: &ID3D11Device, codec: Codec) -> anyhow::Result<Self> {
         unsafe {
             protect(device)?;
             // Without this the MFT would silently decode in software and upload.
@@ -109,9 +186,9 @@ impl Decoder {
                 .context("D3D11 device has no video interface")?;
             ensure!(
                 video
-                    .CheckVideoDecoderFormat(&D3D11_DECODER_PROFILE_HEVC_VLD_MAIN, DXGI_FORMAT_NV12)
+                    .CheckVideoDecoderFormat(&codec.profile(), DXGI_FORMAT_NV12)
                     .is_ok_and(|b| b.as_bool()),
-                "this GPU cannot decode HEVC to NV12"
+                "this GPU cannot decode {codec:?} to NV12"
             );
 
             let mut token = 0;
@@ -120,7 +197,7 @@ impl Decoder {
             let manager: IMFDXGIDeviceManager = manager.context("no DXGI device manager")?;
             manager.ResetDevice(device, token)?;
 
-            let mft = find_decoder()?;
+            let mft = find_decoder(codec)?;
             let attrs = mft.GetAttributes()?;
             ensure!(
                 attrs.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or(0) != 0,
@@ -132,7 +209,7 @@ impl Decoder {
 
             let input = MFCreateMediaType()?;
             input.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-            input.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_HEVC)?;
+            input.SetGUID(&MF_MT_SUBTYPE, &codec.subtype())?;
             input.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
             // A placeholder size so an output type can be set now; the stream's
             // parameter sets correct it through a stream change.
@@ -154,6 +231,7 @@ impl Decoder {
                 _manager: manager,
                 width: 0,
                 height: 0,
+                codec,
                 need_key: true,
                 skipped: 0,
                 silent: 0,
@@ -177,7 +255,7 @@ impl Decoder {
             return Ok(None);
         }
         if self.need_key {
-            if !is_key_frame(data) {
+            if !is_key_frame(data, self.codec) {
                 self.skipped += 1;
                 ensure!(
                     !self.skipped.is_multiple_of(ASK_AGAIN),
@@ -330,11 +408,11 @@ impl Drop for Decoder {
     }
 }
 
-/// The first synchronous HEVC decoder Windows offers (the HEVC Video Extensions).
-fn find_decoder() -> anyhow::Result<IMFTransform> {
+/// The first synchronous decoder Windows offers: its own for H.264, the HEVC Video Extensions.
+fn find_decoder(codec: Codec) -> anyhow::Result<IMFTransform> {
     let input = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
-        guidSubtype: MFVideoFormat_HEVC,
+        guidSubtype: codec.subtype(),
     };
     let category: GUID = MFT_CATEGORY_VIDEO_DECODER;
     unsafe {
@@ -360,12 +438,30 @@ fn find_decoder() -> anyhow::Result<IMFTransform> {
             }
             CoTaskMemFree(Some(list as *const _));
         }
-        found.context("no HEVC decoder: install the HEVC Video Extensions")
+        found.with_context(|| format!("no {codec:?} decoder"))
     }
 }
 
-/// True if the access unit holds an IRAP slice (NAL types 16..=23).
-fn is_key_frame(data: &[u8]) -> bool {
-    data.windows(4)
-        .any(|w| w[..3] == [0, 0, 1] && (16..=23).contains(&((w[3] >> 1) & 0x3f)))
+/// True if the access unit holds a picture that stands alone: HEVC IRAP (NAL types 16..=23) or
+/// H.264 IDR (5).
+fn is_key_frame(data: &[u8], codec: Codec) -> bool {
+    data.windows(4).any(|w| {
+        w[..3] == [0, 0, 1]
+            && match codec {
+                Codec::Hevc => (16..=23).contains(&((w[3] >> 1) & 0x3f)),
+                Codec::H264 => w[3] & 0x1f == 5,
+            }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn another_graphics_card_is_taken_only_if_the_first_cannot_decode() {
+        let pick = |cards: &[u8]| super::choose(cards.iter().copied(), |&c| c >= 10);
+        assert_eq!(pick(&[10, 11]), Some(10));
+        assert_eq!(pick(&[1, 2, 12, 13]), Some(12));
+        assert_eq!(pick(&[1, 2]), Some(1), "none can: the first, which says so");
+        assert_eq!(pick(&[]), None);
+    }
 }

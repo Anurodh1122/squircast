@@ -9,6 +9,12 @@ fn main() -> anyhow::Result<()> {
         println!("squircast {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    if !mirror_ui::media_foundation() {
+        mirror_ui::fatal(
+            "This edition of Windows has no media playback parts. Add them in Settings > System > Optional features: \"Media Feature Pack\", restart, then start SquirCast again.",
+        );
+        return Ok(());
+    }
     // One offscreen picture: no phone needed, so none is looked for.
     if std::env::var_os("MIRROR_SHOT").is_some() {
         return mirror_ui::run(std::sync::mpsc::channel().1, Box::new(|_| {}), Box::new(|_| {}), Box::new(|_| {}), false);
@@ -25,7 +31,11 @@ fn main() -> anyhow::Result<()> {
     }
     mirror_ui::migrate_data();
     mirror_ui::log_to_file(env!("CARGO_PKG_VERSION"));
-    let link = mirror_link::start(off);
+    let h264 = mirror_video::preferred_codec() == mirror_video::Codec::H264;
+    if h264 {
+        eprintln!("app: no HEVC decoder, asking the iPhone for H.264");
+    }
+    let link = mirror_link::start(off, h264);
     let control = Rc::new(link.control);
     // Sound is optional: the mirror still works without an output device.
     let mut player = mirror_audio::Player::new().inspect_err(|e| eprintln!("app: no sound: {e:#}")).ok();

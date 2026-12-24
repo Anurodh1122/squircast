@@ -2,16 +2,17 @@
 use crate::hooks::{self, Step};
 use crate::keymap::{self, Mods};
 use crate::layout::{ASPECT, ZOOM_MAX, ZOOM_MIN, zoom_width_dip, Layout, Size, point};
-use crate::render::{BarButton, Card, Renderer, Scene, button_rects};
+use crate::render::{BarButton, Card, Renderer, Scene, button_rects, row_rects};
 use crate::scroll::{PAD_ASPECT, Pad, Pinch, Scroll};
 use crate::settings::{self, Settings};
 use crate::shell::{self, Tray, WM_SHELL};
 use crate::menu::{self, Pick};
 use crate::clip;
+use crate::setup::{self, Pc, Row};
 use crate::touchpad::{self, PadFrame};
 use anyhow::{Context, Result};
-use mirror_core::{Button, Input, LinkEvent, LinkState, Phase, Point};
-use mirror_video::Decoder;
+use mirror_core::{Button, Input, LinkEvent, LinkState, Need, Phase, Point};
+use mirror_video::{Codec, Decoder};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -31,7 +32,7 @@ use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
+use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::PCWSTR;
 
@@ -46,6 +47,8 @@ const PAD_WHEEL_BLOCK: f32 = 1.5;
 const TOAST: f32 = 2.0;
 const TOAST_FADE: f32 = 0.3;
 
+/// How often the PC is looked at again while the setup list is up.
+const SETUP_AGAIN: std::time::Duration = std::time::Duration::from_secs(3);
 /// How long until a missing video decoder is looked for again.
 const DECODER_AGAIN: std::time::Duration = std::time::Duration::from_secs(5);
 /// A graphics driver update takes some seconds.
@@ -210,6 +213,15 @@ struct App {
     last_keyframe_request: Option<Instant>,
     state: LinkState,
     name: String,
+    /// What the connection last stopped at, and how the stream's phone is reached.
+    need: Option<Need>,
+    wifi: bool,
+    codec: Codec,
+    /// No iPhone was ever connected to this PC.
+    new: bool,
+    pc: Pc,
+    looked: Instant,
+    setup: Option<Vec<Row>>,
     test_picture: bool,
 
     zoom: i32,
@@ -356,6 +368,14 @@ impl App {
             last_keyframe_request: None,
             state: LinkState::Searching,
             name: String::new(),
+            need: None,
+            wifi: false,
+            codec: Codec::Hevc,
+            // Not looked at here: `run` does, so that tests start with a PC that lacks nothing.
+            new: false,
+            pc: Pc { apple: true, decoder: None },
+            looked: Instant::now(),
+            setup: None,
             test_picture: std::env::var_os("MIRROR_TEST_PICTURE").is_some(),
             zoom: 0,
             dpi: 1.0,
@@ -633,6 +653,8 @@ impl App {
             if self.pressed.is_none() {
                 self.drag = Some((cursor(), self.center));
             }
+        } else if self.setup.is_some() {
+            self.open_setup(x, y);
         } else if l.on_screen(x, y) && self.showing_picture() {
             let mut out = Vec::new();
             self.pad.cancel(&mut out);
@@ -719,7 +741,7 @@ impl App {
         let _ = unsafe { ReleaseCapture() };
         let bar = self.view().bar;
         let on = std::array::from_fn(|i| self.option(i));
-        match menu::show(self.hwnd, bar.x + bar.w, bar.y + bar.h, on) {
+        match menu::show(self.hwnd, bar.x + bar.w, bar.y + bar.h, on, &self.status()) {
             Some(Pick::Key(vk)) => self.key(vk, true, Mods { ctrl: true, shift: false, alt: false }),
             Some(Pick::Option(i)) => self.toggle(i),
             None => {}
@@ -885,6 +907,46 @@ impl App {
         }
     }
 
+    /// Looks at what the PC has. A decoder is made to see that one can be.
+    fn look_at_pc(&mut self) {
+        self.looked = Instant::now();
+        // H.264 will do where HEVC cannot be decoded; the message is about HEVC, the better one.
+        let decoder = Decoder::new(&self.render.device, Codec::Hevc).err().filter(|_| Decoder::new(&self.render.device, Codec::H264).is_err());
+        let decoder = decoder.map(|e| decoder_text(&format!("{e:#}")));
+        self.pc = Pc { apple: setup::apple_service(), decoder };
+        self.list();
+    }
+
+    fn list(&mut self) {
+        let list = (self.state != LinkState::Streaming).then(|| setup::rows(self.pc, self.need, self.new)).flatten();
+        if list != self.setup {
+            self.setup = list;
+            self.dirty = true;
+        }
+    }
+
+    /// The first line of the menu: what is in use.
+    fn status(&self) -> String {
+        match self.state {
+            LinkState::Streaming => {
+                let via = if self.wifi { "Wi-Fi" } else { "USB" };
+                let codec = if self.codec == Codec::H264 { "H.264" } else { "HEVC" };
+                format!("{via} \u{00B7} {codec}")
+            }
+            _ => "Not connected".into(),
+        }
+    }
+
+    /// A click on a line of the setup list that can be opened.
+    fn open_setup(&mut self, x: f32, y: f32) {
+        let Some(rows) = &self.setup else { return };
+        let hit = row_rects(&self.view(), rows).iter().position(|r| r.contains(x, y));
+        if let Some(link) = hit.and_then(|i| rows[i].open) {
+            let link = wide(link);
+            unsafe { ShellExecuteW(None, windows::core::w!("open"), PCWSTR(link.as_ptr()), None, None, SW_SHOWNORMAL) };
+        }
+    }
+
     fn showing_picture(&self) -> bool {
         self.state == LinkState::Streaming && self.render.has_picture()
     }
@@ -900,7 +962,14 @@ impl App {
                 self.log(format_args!("test picture: {e:#}"));
             }
         }
+        match s {
+            LinkState::Streaming => (self.need, self.new) = (None, false),
+            // A phone answers: the connecting card says more than the list.
+            LinkState::Connecting => self.need = Some(Need::Other),
+            _ => {}
+        }
         self.state = s;
+        self.list();
         self.dirty = true;
     }
 
@@ -910,6 +979,14 @@ impl App {
                 LinkEvent::State(s) => {
                     self.no_decoder = None;
                     self.set_state(s);
+                }
+                LinkEvent::Need(n) => {
+                    self.need = Some(n);
+                    self.list();
+                }
+                LinkEvent::Via { wifi, h264 } => {
+                    let codec = if h264 { Codec::H264 } else { Codec::Hevc };
+                    (self.wifi, self.codec) = (wifi, codec);
                 }
                 LinkEvent::DeviceName(n) => {
                     let title = wide(&format!("{n} - SquirCast {}", env!("CARGO_PKG_VERSION")));
@@ -957,7 +1034,7 @@ impl App {
             if self.no_decoder.is_some_and(|t| t.elapsed() < DECODER_AGAIN) {
                 return;
             }
-            match Decoder::new(&self.render.device) {
+            match Decoder::new(&self.render.device, self.codec) {
                 Ok(d) => {
                     self.decoder = Some(d);
                     if self.no_decoder.take().is_some() {
@@ -1128,6 +1205,9 @@ impl App {
                 "shot" => {
                     let l = self.view();
                     let mut scene = scene(&self.state, &self.name, self.render.has_picture(), l, self.bar_alpha, self.hover, self.spin);
+                    if let Some(card) = &mut scene.card {
+                        card.rows = self.setup.as_deref();
+                    }
                     scene.toast = self.toast.as_ref().map(|(t, since)| (t.as_str(), toast_alpha(since.elapsed().as_secs_f32())));
                     let r = self.render.capture(&scene).and_then(|(w, h, p)| Ok(hooks::write_png(step.arg.as_ref(), w, h, &p)?));
                     if let Err(e) = r {
@@ -1185,6 +1265,9 @@ impl App {
                 self.dirty = true;
             }
         }
+        if self.setup.is_some() && !self.hidden && self.looked.elapsed() >= SETUP_AGAIN {
+            self.look_at_pc();
+        }
         if self.spinning() {
             let spin = (self.spin + dt).fract();
             // Redraw the spinner 20 times a second, not every frame.
@@ -1207,7 +1290,8 @@ impl App {
         let script = self.script.front().map(|s| s.ms.saturating_sub(self.script_start.elapsed().as_millis() as u64).max(1) as u32);
         // Asleep until the toast starts to fade, then every frame.
         let toast = self.toast.as_ref().map(|(_, since)| (((TOAST - TOAST_FADE - since.elapsed().as_secs_f32()) * 1000.0) as u32).max(16));
-        [toast, self.leave_at.map(|_| 100), self.long_press.map(|_| 16), script, self.spinning().then_some(50)].into_iter().flatten().min()
+        let setup = self.setup.as_ref().map(|_| SETUP_AGAIN.as_millis() as u32);
+        [toast, setup, self.leave_at.map(|_| 100), self.long_press.map(|_| 16), script, self.spinning().then_some(50)].into_iter().flatten().min()
     }
 
     /// Drawing failed. After a graphics driver reset or update everything is made again; the error
@@ -1265,6 +1349,9 @@ impl App {
         }
         let pos = ((self.center.0 - l.cx).round() as i32, (self.center.1 - l.cy).round() as i32);
         let mut scene = scene(&self.state, &self.name, self.render.has_picture(), l, self.bar_alpha, self.hover, self.spin);
+        if let Some(card) = &mut scene.card {
+            card.rows = self.setup.as_deref();
+        }
         scene.toast = self.toast.as_ref().map(|(t, since)| (t.as_str(), toast_alpha(since.elapsed().as_secs_f32())));
         self.render.present(&scene)?;
         self.failing = None;
@@ -1309,12 +1396,13 @@ impl App {
 
 fn card_for<'a>(state: &'a LinkState, name: &'a str, spin: f32) -> Card<'a> {
     let spinner = Some(spin);
-    match state {
-        LinkState::Searching => Card { title: "Searching for iPhone", detail: "Connect it with a cable or join the same Wi-Fi network.", spinner },
-        LinkState::Connecting => Card { title: "Connecting", detail: if name.is_empty() { "Keep your iPhone unlocked." } else { name }, spinner },
-        LinkState::Streaming => Card { title: "Waiting for picture", detail: "Keep your iPhone unlocked.", spinner },
-        LinkState::Failed(why) => Card { title: "Unable to mirror", detail: why, spinner: None },
-    }
+    let card = match state {
+        LinkState::Searching => Card { title: "Searching for iPhone", detail: "Connect it with a cable or join the same Wi-Fi network.", spinner, rows: None },
+        LinkState::Connecting => Card { title: "Connecting", detail: if name.is_empty() { "Keep your iPhone unlocked." } else { name }, spinner, rows: None },
+        LinkState::Streaming => Card { title: "Waiting for picture", detail: "Keep your iPhone unlocked.", spinner, rows: None },
+        LinkState::Failed(why) => Card { title: "Unable to mirror", detail: why, spinner: None, rows: None },
+    };
+    card
 }
 
 fn scene<'a>(state: &'a LinkState, name: &'a str, has_picture: bool, layout: Layout, bar_alpha: f32, hover: Option<BarButton>, spin: f32) -> Scene<'a> {
@@ -1324,9 +1412,9 @@ fn scene<'a>(state: &'a LinkState, name: &'a str, has_picture: bool, layout: Lay
 
 /// What to do about a decoder that cannot be made.
 fn decoder_text(error: &str) -> &'static str {
-    if error.contains("no HEVC decoder") {
-        "Windows cannot decode the iPhone's video yet. Install \"HEVC Video Extensions\" from the Microsoft Store, then start this app again."
-    } else if error.contains("cannot decode HEVC") || error.contains("no video interface") {
+    if error.contains("no Hevc decoder") {
+        "Windows cannot decode the iPhone's video yet. Install \"HEVC Video Extensions\" from the Microsoft Store."
+    } else if error.contains("cannot decode Hevc") || error.contains("no video interface") {
         "This PC's graphics card cannot decode the iPhone's video (HEVC)."
     } else {
         "The video decoder did not start. Update the graphics driver and start this app again."
@@ -1340,6 +1428,11 @@ fn pictures_folder() -> Result<PathBuf> {
         CoTaskMemFree(Some(p.0 as _));
         Ok(PathBuf::from(path?))
     }
+}
+
+/// The link keeps the last phone's id here (see mirror-link's wifi.rs).
+fn phone_known() -> bool {
+    std::env::var_os("LOCALAPPDATA").is_some_and(|b| std::path::Path::new(&b).join("squircast").join("phone").exists())
 }
 
 /// Local date and time, to the millisecond so that two shots never share a name.
@@ -1384,6 +1477,12 @@ fn screenshot(path: &str) -> Result<()> {
     let has = render.has_picture();
     let toast = var("MIRROR_SHOT_TOAST");
     let mut scene = scene(&state, "iPhone", has, layout, bar, None, 0.3);
+    // MIRROR_SHOT_SETUP=1: the list as a new user with Developer Mode off and no decoder sees it.
+    let pc = Pc { apple: true, decoder: Some("Install \"HEVC Video Extensions\" from the Microsoft Store.") };
+    let rows = setup::rows(pc, Some(Need::DeveloperMode), true).filter(|_| var("MIRROR_SHOT_SETUP") == "1");
+    if let Some(card) = &mut scene.card {
+        card.rows = rows.as_deref();
+    }
     scene.toast = (!toast.is_empty()).then_some((toast.as_str(), 1.0));
     let (w, h, pixels) = render.capture(&scene)?;
     hooks::write_png(path.as_ref(), w, h, &pixels)?;
@@ -1521,6 +1620,8 @@ pub fn run(
         // Without an icon there would be no way back.
         app.show();
     }
+    app.new = !phone_known();
+    app.look_at_pc();
     app.script_start = Instant::now();
 
     let result = loop_until_quit(&mut app);
@@ -1611,7 +1712,7 @@ mod tests {
 
     #[test]
     fn a_missing_decoder_says_what_to_install_and_is_not_tried_for_every_frame() {
-        assert!(decoder_text("no HEVC decoder: install the HEVC Video Extensions").contains("Microsoft Store"));
+        assert!(decoder_text("no Hevc decoder").contains("Microsoft Store"));
         let (mut a, _sent) = app(HWND::default());
         a.no_decoder = Some(Instant::now());
         a.video(&[0; 8], 0);

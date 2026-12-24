@@ -9,6 +9,8 @@ use idevice::{
     usbmuxd::{Connection, UsbmuxdAddr, UsbmuxdConnection},
 };
 
+use mirror_core::Need;
+
 const LABEL: &str = "squircast";
 const DEVELOPER_MODE: &str = "Turn on Developer Mode on your iPhone: Settings > Privacy & Security > Developer Mode.";
 
@@ -19,6 +21,8 @@ pub enum Problem {
     NoPhone,
     /// Text for the user.
     Failed(String),
+    /// A failure that the setup list has a line for.
+    Blocked(Need, String),
 }
 
 impl From<String> for Problem {
@@ -29,7 +33,21 @@ impl From<String> for Problem {
 
 impl From<IdeviceError> for Problem {
     fn from(e: IdeviceError) -> Self {
-        Self::Failed(friendly(&e))
+        match need(&e) {
+            Some(n) => Self::Blocked(n, friendly(&e)),
+            None => Self::Failed(friendly(&e)),
+        }
+    }
+}
+
+fn need(e: &IdeviceError) -> Option<Need> {
+    match e {
+        IdeviceError::Socket(io) if matches!(io.kind(), std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound) => {
+            Some(Need::Service)
+        }
+        IdeviceError::PairingDialogResponsePending | IdeviceError::UserDeniedPairing => Some(Need::Trust),
+        IdeviceError::DeveloperModeNotEnabled => Some(Need::DeveloperMode),
+        _ => None,
     }
 }
 
@@ -163,7 +181,7 @@ async fn ask_for_developer_mode(status: impl Future<Output = Option<bool>>, show
         Ok(Err(e)) => eprintln!("link: Developer Mode switch not shown: {e}"),
         Err(_) => eprintln!("link: Developer Mode switch not shown: no answer"),
     }
-    Some(Problem::Failed(DEVELOPER_MODE.into()))
+    Some(Problem::Blocked(Need::DeveloperMode, DEVELOPER_MODE.into()))
 }
 
 /// Answers the phone's keep-alive; without it iOS drops network connections after a while.
@@ -192,7 +210,7 @@ mod tests {
             };
             let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
             let told = rt.block_on(ask_for_developer_mode(std::future::ready(status), show));
-            (matches!(told, Some(Problem::Failed(t)) if t.contains("Developer Mode")), shown.get())
+            (matches!(told, Some(Problem::Blocked(Need::DeveloperMode, t)) if t.contains("Developer Mode")), shown.get())
         };
         assert_eq!(ask(Some(false), true), (true, true));
         assert_eq!(ask(Some(false), false), (true, true), "still told what to do");

@@ -1,5 +1,6 @@
 //! D3D11 drawing: one shader for shadow, bezel and picture; Direct2D for the bar and cards.
 use crate::layout::{CORNER_EXT, CORNER_N, Layout, Rect};
+use crate::setup::{Mark, Row};
 use anyhow::{Context, Result, anyhow};
 use mirror_video::Frame;
 use windows::Win32::Foundation::HWND;
@@ -113,6 +114,25 @@ pub struct Card<'a> {
     pub detail: &'a str,
     /// Spinner phase in turns; None hides the spinner.
     pub spinner: Option<f32>,
+    /// The setup list, shown instead of the rest.
+    pub rows: Option<&'a [Row]>,
+}
+
+/// Where each line of the setup list is, for drawing and for clicks. A missing line is taller: it
+/// says how to get it.
+pub fn row_rects(l: &Layout, rows: &[Row]) -> Vec<Rect> {
+    let w = (l.screen_w.min(l.screen_h) * 0.84).round();
+    let line = (l.screen_w.min(l.screen_h) / 13.0).round();
+    let height = |i: usize| if rows[i].mark == Mark::Missing { line * 3.4 } else { line };
+    let total: f32 = (0..rows.len()).map(height).sum();
+    let mut y = (l.cy - total / 2.0).round();
+    (0..rows.len())
+        .map(|i| {
+            let r = Rect { x: l.cx - w / 2.0, y, w, h: height(i) };
+            y += r.h;
+            r
+        })
+        .collect()
 }
 
 pub struct Scene<'a> {
@@ -200,6 +220,11 @@ impl Renderer {
             device.CreateSamplerState(&sd, Some(&mut sampler))?;
 
             let dxgi: IDXGIDevice = device.cast()?;
+            // For reports from other PCs.
+            if let Ok(d) = dxgi.GetAdapter().and_then(|a| a.GetDesc()) {
+                let name = String::from_utf16_lossy(&d.Description);
+                eprintln!("ui: graphics {}", name.trim_end_matches('\0'));
+            }
             let factory: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let d2d = factory.CreateDevice(&dxgi)?.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
@@ -387,11 +412,19 @@ impl Renderer {
         unsafe { Ok(self.d2d.CreateSolidColorBrush(&c, None)?) }
     }
 
+    fn text_left(&self, text: &str, size: f32, c: D2D1_COLOR_F, rect: Rect) -> Result<()> {
+        self.draw_text(text, size, false, DWRITE_TEXT_ALIGNMENT_LEADING, c, rect)
+    }
+
     fn text(&self, text: &str, size: f32, bold: bool, c: D2D1_COLOR_F, rect: Rect) -> Result<()> {
+        self.draw_text(text, size, bold, DWRITE_TEXT_ALIGNMENT_CENTER, c, rect)
+    }
+
+    fn draw_text(&self, text: &str, size: f32, bold: bool, align: DWRITE_TEXT_ALIGNMENT, c: D2D1_COLOR_F, rect: Rect) -> Result<()> {
         unsafe {
             let weight = if bold { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL };
             let fmt = self.dwrite.CreateTextFormat(w!("Segoe UI"), None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("en-us"))?;
-            fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            fmt.SetTextAlignment(align)?;
             let wide: Vec<u16> = text.encode_utf16().collect();
             let r = D2D_RECT_F { left: rect.x, top: rect.y, right: rect.x + rect.w, bottom: rect.y + rect.h };
             self.d2d.DrawText(&wide, &fmt, &r, &self.brush(c)?, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
@@ -430,10 +463,39 @@ impl Renderer {
         Ok(())
     }
 
+    fn setup_list(&self, l: &Layout, rows: &[Row]) -> Result<()> {
+        let rects = row_rects(l, rows);
+        let line = (l.screen_w.min(l.screen_h) / 13.0).round();
+        let size = line * 0.56;
+        let white = |a| color(1.0, 1.0, 1.0, a);
+        if let Some(top) = rects.first() {
+            let at = Rect { y: top.y - line * 2.0, h: line * 1.5, ..*top };
+            self.text("Set up", size * 1.3, true, white(0.95), at)?;
+        }
+        for (row, r) in rows.iter().zip(rects) {
+            let (mark, tint, ink) = match row.mark {
+                Mark::Done => ("\u{2713}", color(0.35, 0.85, 0.45, 1.0), white(0.55)),
+                Mark::Missing => ("\u{2717}", color(1.0, 0.45, 0.38, 1.0), white(0.95)),
+                Mark::Waiting => ("\u{2022}", white(0.3), white(0.35)),
+            };
+            self.text_left(mark, size, tint, Rect { w: line, h: line, ..r })?;
+            let body = Rect { x: r.x + line, w: r.w - line, h: line, ..r };
+            self.text_left(row.name, size, ink, body)?;
+            if r.h > line {
+                let click = if row.open.is_some() { " Click to open the Store." } else { "" };
+                let fix = format!("{}{click}", row.fix);
+                self.text_left(&fix, size * 0.82, white(0.62), Rect { y: r.y + line, h: r.h - line, ..body })?;
+            }
+        }
+        Ok(())
+    }
+
     fn overlay(&self, scene: &Scene) -> Result<()> {
         let l = &scene.layout;
         let k = l.scale;
-        if let Some(card) = &scene.card {
+        if let Some(rows) = scene.card.as_ref().and_then(|c| c.rows) {
+            self.setup_list(l, rows)?;
+        } else if let Some(card) = &scene.card {
             let w = l.screen_w.min(l.screen_h) * 0.84;
             let (x, y) = (l.cx - w / 2.0, l.cy);
             if let Some(phase) = card.spinner {
