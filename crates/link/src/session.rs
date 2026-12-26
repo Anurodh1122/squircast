@@ -1846,7 +1846,7 @@ mod tests {
                 self.mute_presses += 1;
                 Ok(())
             };
-            flip_mute(&self.prefs.marks.muted, want, press).await.unwrap();
+            flip_mute(&self.prefs.marks.muted, want, None, press).await.unwrap();
         }
 
         async fn brighten(&mut self) {
