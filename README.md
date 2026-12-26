@@ -104,10 +104,10 @@ Tick these in the window menu or the tray menu:
 
 | Option | Default | What it does |
 |---|---|---|
-| Dim iPhone while mirroring | Off | Turns the phone's brightness down; on close puts it back to about where it was. |
-| Lock iPhone when closing | Off | Locks the phone when you quit or turn SquirCast off, and when the PC goes to sleep. |
+| Dim iPhone while mirroring | Off | Turns the phone's brightness down; puts it back to about where it was when you quit, turn SquirCast off or lock the PC. After PC sleep it stays down until then. |
+| Lock iPhone when closing | Off | Locks the phone when you quit or turn SquirCast off, and when the PC is locked or goes to sleep. |
 | Always on top | Off | Keeps the window above others. |
-| Silence iPhone while mirroring | On | Mutes the phone itself; unmutes when you quit or turn SquirCast off. After PC sleep it stays muted until then. |
+| Silence iPhone while mirroring | On | Mutes the phone itself; unmutes when you quit, turn SquirCast off or lock the PC. After PC sleep it stays muted until then. |
 | Global shortcut to show or hide | Off | Ctrl+Alt+Shift+H, from any program, shows the window or turns SquirCast off to the tray. |
 | Start with Windows (tray menu) | Off | When you sign in, starts SquirCast in the tray, turned off. Click the icon to connect. |
 

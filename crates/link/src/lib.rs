@@ -30,8 +30,8 @@ pub struct Link {
     pub control: Control,
 }
 
-/// Ends or suspends the session from outside the input queue. Every call waits until the phone has
-/// been told and has its brightness and sound back, but not for long.
+/// Ends or suspends the session from outside the input queue. `sleep` and `close` wait until the
+/// phone has been told, but not for long; with `close` it has its brightness and sound back by then.
 pub struct Control {
     input: WeakUnboundedSender<Msg>,
     parked: mpsc::Receiver<()>,

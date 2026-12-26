@@ -474,8 +474,8 @@ pub(crate) mod tests {
 
     /// A phone with even steps that counts its presses.
     pub(crate) struct Fake {
-        level: Option<f64>,
-        presses: usize,
+        pub(crate) level: Option<f64>,
+        pub(crate) presses: usize,
         /// Screen off or locked: the keys do nothing.
         ignores: bool,
         /// Time each press takes.

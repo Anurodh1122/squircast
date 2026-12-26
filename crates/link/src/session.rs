@@ -105,7 +105,7 @@ where
 
 /// How a session ended without a failure.
 enum End {
-    /// The app ends, is turned off, or the PC goes to sleep.
+    /// The app ends, is turned off, or the PC is locked or goes to sleep.
     Closed,
     /// The phone is to be reached another way, at once: over this cable, or (`None`) its cable was
     /// pulled and it has to be found again.
@@ -196,6 +196,14 @@ impl Prefs {
             _ => return false,
         }
         true
+    }
+
+    /// What a phone is told with its first picture. Also undone again if that was asked for while
+    /// disconnected, or never came about.
+    fn for_first_picture(&self) -> impl Iterator<Item = Input> {
+        let silent = (self.silent || self.marks.muted.get()).then_some(Input::SetSilent(self.silent));
+        let dim = (self.dim || self.marks.dimmed.get()).then_some(Input::SetDim(self.dim));
+        silent.into_iter().chain(dim)
     }
 }
 
@@ -678,9 +686,10 @@ async fn session(
         return result;
     }
     // Let queued input reach the phone first, so no finger or key stays held down.
-    // On a clean end the brightness is restored too, and on exit the phone locked if asked.
+    // On a clean end, but for a PC sleep, the brightness and sound are restored too; then the phone is
+    // locked if asked.
     leave.set(match result {
-        Ok(End::Closed) => Some(leaving(prefs.lock, input.asleep(), Instant::now())),
+        Ok(End::Closed) => Some(leaving(prefs.lock, input, Instant::now())),
         // Brightness and sound stay as they are for the next session.
         Ok(End::Moved(_)) | Err(_) => None,
     });
@@ -802,12 +811,8 @@ async fn receive(
                     if !*streamed {
                         *streamed = true;
                         state(events, LinkState::Streaming);
-                        // Also undone again if that was asked for while disconnected.
-                        if prefs.silent || prefs.marks.muted.get() {
-                            let _ = input_tx.send(Input::SetSilent(prefs.silent));
-                        }
-                        if prefs.dim || prefs.marks.dimmed.get() {
-                            let _ = input_tx.send(Input::SetDim(prefs.dim));
+                        for i in prefs.for_first_picture() {
+                            let _ = input_tx.send(i);
                         }
                     }
                     let pts_us = started.elapsed().as_micros() as u64;
@@ -911,14 +916,17 @@ async fn flip_mute(
 #[derive(Clone, Copy)]
 struct Leave {
     lock: bool,
-    /// The PC is going to sleep, not closing the app.
+    /// Give the phone its brightness and sound back. Not when the PC goes to sleep: the presses may
+    /// not arrive, so our changes and their marks stay for the next session.
+    undo: bool,
+    /// The PC is going to sleep: there is less time.
     sleeping: bool,
 }
 
 /// Going to sleep, the connection may already be dying: a Mute press then may or may not arrive, and
-/// the Mute key only flips. So the phone stays muted until the app is really closed.
+/// the Mute key only flips. So the phone stays muted, also when it was just turned off.
 fn should_unmute(leave: Leave) -> bool {
-    !leave.sleeping
+    leave.undo && !leave.sleeping
 }
 
 /// A Lock press on a dark phone would wake it: only when the screen is known to be lit.
@@ -942,9 +950,25 @@ fn undo_time(leave: Leave) -> Duration {
 }
 
 /// How to end from `now` on, and by when our changes have to be undone.
-fn leaving(lock: bool, sleeping: bool, now: Instant) -> (Leave, Instant) {
-    let leave = Leave { lock, sleeping };
+fn leaving(lock: bool, input: &Inbox, now: Instant) -> (Leave, Instant) {
+    let leave = Leave { lock, undo: input.gives_back(), sleeping: input.asleep() };
     (leave, now + undo_time(leave))
+}
+
+/// Undoes our changes, as far as `leave` says. That may change while it runs.
+async fn undo_changes<P>(
+    phone: &mut P,
+    leave: impl Fn() -> Option<Leave>,
+    unmute: impl AsyncFnOnce(&mut P),
+    brighten: impl AsyncFnOnce(&mut P),
+) {
+    // Before locking: the phone gets its sound back.
+    if leave().is_some_and(should_unmute) {
+        unmute(phone).await;
+    }
+    if leave().is_some_and(|l| l.undo) {
+        brighten(phone).await;
+    }
 }
 
 /// Gives the input task `wait` to end. Locking the PC may be followed at once by its sleep, which
@@ -957,8 +981,8 @@ async fn let_go(controls: &mut tokio::task::JoinHandle<()>, input: &mut Inbox, l
             biased;
             () = input.falls_asleep(), if leave.get().is_some_and(|(l, _)| !l.sleeping) => {
                 leave.set(leave.get().map(|(l, by)| {
-                    let (l, sooner) = leaving(l.lock, true, Instant::now());
-                    (l, by.min(sooner))
+                    let l = Leave { sleeping: true, ..l };
+                    (l, by.min(Instant::now() + undo_time(l)))
                 }));
             }
             _ = &mut *controls => return,
@@ -1097,17 +1121,21 @@ impl Controls {
         let Some((leave, _)) = end.get() else { return };
         let by = || end.get().map(|(_, by)| by);
         let undo = async |(c, _): &mut (&mut Self, &mut Planner)| {
-            // Before locking: the phone gets its sound back.
-            if end.get().is_some_and(|(l, _)| should_unmute(l))
-                && let Err(e) = c.set_silent(false).await
-            {
-                eprintln!("link: not unmuted: {e}");
-            }
-            if c.dimmer.dimmed.get()
-                && let Err(e) = c.undim(by).await
-            {
-                eprintln!("link: brightness not restored: {e}");
-            }
+            let unmute = async |c: &mut &mut Self| {
+                if let Err(e) = c.set_silent(false).await {
+                    eprintln!("link: not unmuted: {e}");
+                }
+            };
+            let brighten = async |c: &mut &mut Self| {
+                if c.dimmer.dimmed.get()
+                    && let Err(e) = c.undim(by).await
+                {
+                    eprintln!("link: brightness not restored: {e}");
+                }
+            };
+            undo_changes(c, || end.get().map(|(l, _)| l), unmute, brighten).await;
+            // The dimming task is stopped next: not between a key's down and up.
+            c.dimmer.release().await;
         };
         let lock = async |(c, planner): &mut (&mut Self, &mut Planner)| {
             if leave.lock {
@@ -1726,20 +1754,22 @@ mod tests {
 
     #[test]
     fn sleep_never_presses_mute() {
-        assert!(!should_unmute(Leave { lock: false, sleeping: true }));
-        assert!(should_unmute(Leave { lock: false, sleeping: false }));
+        assert!(!should_unmute(Leave { lock: false, undo: true, sleeping: true }));
+        assert!(should_unmute(Leave { lock: false, undo: true, sleeping: false }));
     }
 
     #[test]
     fn lock_on_exit_needs_a_lit_screen() {
-        assert!(should_lock(Leave { lock: true, sleeping: false }, true));
-        assert!(!should_lock(Leave { lock: true, sleeping: false }, false));
-        assert!(!should_lock(Leave { lock: false, sleeping: false }, true));
+        for undo in [true, false] {
+            assert!(should_lock(Leave { lock: true, undo, sleeping: false }, true));
+            assert!(!should_lock(Leave { lock: true, undo, sleeping: false }, false));
+            assert!(!should_lock(Leave { lock: false, undo, sleeping: false }, true));
+        }
     }
 
     #[test]
     fn a_slow_brightness_restore_does_not_keep_the_phone_unlocked() {
-        let time = |lock, sleeping| undo_time(Leave { lock, sleeping }).as_millis();
+        let time = |lock, sleeping| undo_time(Leave { lock, undo: true, sleeping }).as_millis();
         assert_eq!((time(true, true), time(true, false), time(false, true)), (1200, 2800, 3500));
         let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
         let end = |by: Duration, takes: Duration| {
@@ -1765,7 +1795,7 @@ mod tests {
                 let mut inbox = Inbox::new(rx, false);
                 tx.send(end).unwrap();
                 assert_eq!(inbox.recv().await, None);
-                let (leave, by) = leaving(true, inbox.asleep(), Instant::now());
+                let (leave, by) = leaving(true, &inbox, Instant::now());
                 assert!(should_unmute(leave) && should_lock(leave, true));
                 let (mut phone, dimmer) = (fake(Some(0.0)), dimmed_from(0.59, true));
                 phone.slow = Duration::from_millis(100);
@@ -1776,6 +1806,135 @@ mod tests {
                 assert!(!dimmer.dimmed.get(), "no mark left for the next session");
             });
         }
+    }
+
+    /// A phone whose Mute key only flips it, and what the app keeps about it.
+    struct Handset {
+        muted: bool,
+        mute_presses: u32,
+        screen: quiet::tests::Fake,
+        dimmer: Dimmer,
+        prefs: Prefs,
+    }
+
+    impl Handset {
+        /// As it is while mirrored: muted, and dimmed from 0.59.
+        fn mirrored(folder: &std::path::Path) -> Self {
+            let mute = Mark::load(Some(folder), "muted", "A");
+            mute.set(true).unwrap();
+            let dimmer = quiet::tests::dimmed_from(0.59, true);
+            let mut prefs = Prefs { silent: true, dim: true, ..Prefs::default() };
+            (prefs.marks.muted, prefs.marks.dimmed) = (Rc::new(mute), dimmer.dimmed.clone());
+            Self { muted: true, mute_presses: 0, screen: quiet::tests::fake(Some(0.0)), dimmer, prefs }
+        }
+
+        async fn set_silent(&mut self, want: bool) {
+            let press = async {
+                self.muted = !self.muted;
+                self.mute_presses += 1;
+                Ok(())
+            };
+            flip_mute(&self.prefs.marks.muted, want, press).await.unwrap();
+        }
+
+        async fn brighten(&mut self) {
+            quiet::restore(&mut self.screen, &self.dimmer, || None).await.unwrap();
+        }
+
+        fn untouched(&self) -> bool {
+            self.muted && self.prefs.marks.muted.get() && self.mute_presses == 0 && self.dimmer.dimmed.get() && self.screen.presses == 0
+        }
+
+        /// Undone, and known to be.
+        fn given_back(&self) -> bool {
+            !self.muted && !self.prefs.marks.muted.get() && !self.dimmer.dimmed.get() && quiet::tests::at(&self.screen, 0.59)
+        }
+
+        /// A session ends the way `end` asks for.
+        async fn end(&mut self, inbox: &mut Inbox, tx: &UnboundedSender<crate::inbox::Msg>, end: crate::inbox::Msg) {
+            tx.send(end).unwrap();
+            assert_eq!(inbox.recv().await, None);
+            let (leave, _) = leaving(false, inbox, Instant::now());
+            undo_changes(self, || Some(leave), async |p| p.set_silent(false).await, async |p| p.brighten().await).await;
+        }
+
+        /// The next session, with another `Dimmer` for the same mark, shows its first picture.
+        async fn first_picture(&mut self) {
+            self.dimmer = Dimmer { dimmed: self.prefs.marks.dimmed.clone(), ..Dimmer::default() };
+            for i in self.prefs.for_first_picture().collect::<Vec<_>>() {
+                match i {
+                    Input::SetSilent(want) => self.set_silent(want).await,
+                    Input::SetDim(false) => self.brighten().await,
+                    Input::SetDim(true) => {
+                        // As `keep_dim` does.
+                        self.dimmer.here.set(true);
+                        self.dimmer.dimmed.set_from(self.screen.level).unwrap_or_default();
+                        self.screen.level = Some(0.0);
+                    }
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
+    }
+
+    fn mark_folder(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("iphone-mirror-{name}-{}", std::process::id()))
+    }
+
+    #[test]
+    fn locking_gives_the_phone_back_and_unlocking_silences_and_dims_it_again() {
+        use crate::inbox::Msg;
+        let folder = mark_folder("lock");
+        wait(async {
+            let (tx, rx) = unbounded_channel();
+            let (mut inbox, mut phone) = (Inbox::new(rx, false), Handset::mirrored(&folder));
+            for n in 0..3 {
+                phone.end(&mut inbox, &tx, Msg::Off(true)).await;
+                assert!(phone.given_back() && phone.mute_presses == 2 * n + 1, "usable while the PC is locked");
+                tx.send(Msg::Off(false)).unwrap();
+                assert!(!inbox.wake(|_| {}).await && !inbox.paused());
+                phone.first_picture().await;
+                assert!(phone.muted && phone.prefs.marks.muted.get() && phone.mute_presses == 2 * n + 2, "pressed once");
+                assert!(phone.prefs.marks.dimmed.get() && phone.screen.level == Some(0.0));
+            }
+        });
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn sleep_leaves_sound_and_brightness_to_the_next_session() {
+        use crate::inbox::Msg;
+        let folder = mark_folder("sleep");
+        wait(async {
+            let (tx, rx) = unbounded_channel();
+            let (mut inbox, mut phone) = (Inbox::new(rx, false), Handset::mirrored(&folder));
+            for _ in 0..3 {
+                phone.end(&mut inbox, &tx, Msg::Sleep(true)).await;
+                assert!(phone.untouched(), "nothing is pressed into a connection that may be dying");
+                tx.send(Msg::Sleep(false)).unwrap();
+                assert!(!inbox.wake(|_| {}).await && !inbox.paused());
+                phone.first_picture().await;
+                assert!(phone.untouched(), "as before, and not flipped");
+                assert_eq!(phone.prefs.marks.dimmed.before(), Some(0.59));
+            }
+            phone.end(&mut inbox, &tx, Msg::Sleep(true)).await;
+            (phone.prefs.silent, phone.prefs.dim) = (false, false);
+            phone.first_picture().await;
+            assert!(phone.given_back() && phone.mute_presses == 1, "switched off meanwhile: undone now");
+        });
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn closing_gives_sound_and_brightness_back() {
+        let folder = mark_folder("close");
+        wait(async {
+            let (tx, rx) = unbounded_channel();
+            let (mut inbox, mut phone) = (Inbox::new(rx, false), Handset::mirrored(&folder));
+            phone.end(&mut inbox, &tx, crate::inbox::Msg::Close).await;
+            assert!(phone.given_back() && phone.mute_presses == 1);
+        });
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]
@@ -1789,7 +1948,7 @@ mod tests {
                 queued.into_iter().for_each(|m| tx.send(m).unwrap());
                 assert_eq!(inbox.recv().await, None);
                 let began = Instant::now();
-                let leave = Rc::new(Cell::new(Some((Leave { lock: true, sleeping: false }, began + had))));
+                let leave = Rc::new(Cell::new(Some((Leave { lock: true, undo: true, sleeping: false }, began + had))));
                 let (seen, told) = (Rc::new(Cell::new(None)), leave.clone());
                 let mut controls = tokio::task::spawn_local({
                     let seen = seen.clone();
@@ -1801,7 +1960,7 @@ mod tests {
                         }
                         tokio::time::sleep(Duration::from_millis(50)).await;
                         let (end, by) = told.get().unwrap();
-                        assert!(end.lock);
+                        assert!(end.lock && end.undo);
                         seen.set(Some((first, end.sleeping, by - began)));
                     }
                 });
@@ -1810,7 +1969,7 @@ mod tests {
                 seen.get().unwrap()
             }))
         };
-        let long = undo_time(Leave { lock: true, sleeping: false });
+        let long = undo_time(Leave { lock: true, undo: true, sleeping: false });
         let short = |d: Duration| d < Duration::from_millis(BEFORE_SLEEP);
         let (first, last, by) = run(vec![Msg::Off(true), Msg::Sleep(true)], None, long);
         assert!(first && last && short(by), "known before anything is undone: {by:?}");
@@ -1831,7 +1990,7 @@ mod tests {
                 tx.send(m).unwrap();
             }
             assert_eq!(inbox.recv().await, None);
-            let leave = Cell::new(Some(leaving(false, inbox.asleep(), Instant::now())));
+            let leave = Cell::new(Some(leaving(false, &inbox, Instant::now())));
             let mut controls = tokio::task::spawn_local(std::future::pending());
             let_go(&mut controls, &mut inbox, &leave, Duration::from_millis(50)).await;
             assert!(controls.await.unwrap_err().is_cancelled());

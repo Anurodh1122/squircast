@@ -11,6 +11,7 @@
 - A "Global shortcut to show or hide" option (off by default): Ctrl+Alt+Shift+H shows the window, or hides it in the tray, from any program. Hiding turns SquirCast off, as closing does, so showing it connects again.
 - After a crash a small report (version, time, what happened, the last log lines) is kept on this PC, and the next start asks once whether to open it. Nothing is sent anywhere and there is no telemetry; quoted text and addresses are taken out.
 - Locking the PC (Win+L) ends the phone session, as sleep and shutdown do, so a locked PC does not keep streaming, playing sound or syncing the clipboard. Unlocking connects again, unless SquirCast was turned off. Not yet tried on a phone.
+- When the PC goes to sleep, the brightness keys are no longer pressed on the iPhone: it stays dimmed as well as silenced, and the next connection carries on from there. Locking the PC, quitting and turning SquirCast off still give sound and brightness back. Not yet tried on a phone.
 - When the PC goes to sleep right after SquirCast was turned off, the iPhone is still locked in time if that option is on, and Mute is not pressed into a connection that is going away. Not yet tried on a phone.
 - What SquirCast remembers about a silenced or dimmed iPhone survives a file that could not be written or was damaged, and Mute is no longer pressed when there is no time left to let go of it. The iPhone still does not say whether it is muted, so silencing can still end up the wrong way round. Not yet tried on a phone.
 - The log says when Mute was pressed, and which way.

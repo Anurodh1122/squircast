@@ -71,6 +71,12 @@ impl Inbox {
         self.asleep || self.off
     }
 
+    /// The phone gets its brightness and sound back now: the app ends, is turned off or the PC is
+    /// locked. After a sleep the next session carries on where this one stopped.
+    pub fn gives_back(&self) -> bool {
+        self.closed || self.off
+    }
+
     /// `None` from the moment the session has to end. Safe to use in `select!`.
     pub async fn recv(&mut self) -> Option<Input> {
         loop {
