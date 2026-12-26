@@ -717,7 +717,7 @@ dependencies = [
 
 [[package]]
 name = "mirror-app"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "mirror-audio",
@@ -730,7 +730,7 @@ dependencies = [
 
 [[package]]
 name = "mirror-audio"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "fdk-aac",
@@ -740,11 +740,11 @@ dependencies = [
 
 [[package]]
 name = "mirror-core"
-version = "0.1.1"
+version = "0.1.2"
 
 [[package]]
 name = "mirror-link"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "flate2",
  "idevice",
@@ -761,7 +761,7 @@ dependencies = [
 
 [[package]]
 name = "mirror-ui"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "mirror-core",
@@ -773,7 +773,7 @@ dependencies = [
 
 [[package]]
 name = "mirror-video"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "windows",
