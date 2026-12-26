@@ -862,9 +862,27 @@ fn press_mute(want: bool, muted: bool) -> bool {
     want != muted
 }
 
-/// Presses the Mute key down with `press` and keeps the mark true to it, whatever fails.
-async fn flip_mute(mark: &Mark, want: bool, press: impl Future<Output = Result<(), IdeviceError>>) -> Result<bool, IdeviceError> {
+/// One Mute press with its pause. None is started that would not end in time: a key must not stay
+/// down.
+const MUTE_PRESS: Duration = Duration::from_millis(150);
+
+/// Presses the Mute key down with `press` and keeps the mark true to it, as far as can be told: the
+/// phone confirms no press, only a failed sending is noticed. `by`: when the session has to be over.
+async fn flip_mute(
+    mark: &Mark,
+    want: bool,
+    by: Option<Instant>,
+    press: impl Future<Output = Result<(), IdeviceError>>,
+) -> Result<bool, IdeviceError> {
     if !press_mute(want, mark.get()) {
+        // An earlier change may not have reached the file.
+        if let Err(e) = mark.set(want) {
+            eprintln!("link: mute still not written down: {e}");
+        }
+        return Ok(false);
+    }
+    if by.is_some_and(|t| Instant::now() + MUTE_PRESS > t) {
+        eprintln!("link: Mute not pressed, no time left; done on the next connection");
         return Ok(false);
     }
     // Remembered before the press: a mute that would be forgotten could never be undone.
@@ -882,6 +900,9 @@ async fn flip_mute(mark: &Mark, want: bool, press: impl Future<Output = Result<(
         && let Err(e) = mark.set(false)
     {
         eprintln!("link: mute not forgotten: {e}");
+    }
+    if pressed.is_ok() {
+        eprintln!("link: Mute pressed to {} the phone, which does not confirm it", if want { "silence" } else { "unmute" });
     }
     pressed.map(|()| true)
 }
@@ -1063,7 +1084,8 @@ impl Controls {
         self.silent = Some(want);
         let Some(i) = self.indigo.as_mut() else { return Ok(()) };
         let (page, usage, hold) = control::button(Button::Mute);
-        if flip_mute(&self.muted, want, i.send_button(page.into(), usage.into(), ButtonState::Down)).await? {
+        let by = self.leave.get().map(|(_, by)| by);
+        if flip_mute(&self.muted, want, by, i.send_button(page.into(), usage.into(), ButtonState::Down)).await? {
             tokio::time::sleep(Duration::from_millis(hold)).await;
             i.send_button(page.into(), usage.into(), ButtonState::Up).await?;
         }
@@ -1648,6 +1670,7 @@ mod tests {
         let fails = || std::future::ready(Err(IdeviceError::Socket(std::io::ErrorKind::BrokenPipe.into())));
         let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
         rt.block_on(async {
+            let flip_mute = async |mark: &Mark, want, press| flip_mute(mark, want, None, press).await;
             assert!(flip_mute(&mark, true, fails()).await.is_err());
             assert!(!mark.get() && !on_disk(), "closing must not mute a phone that never was");
             assert!(flip_mute(&mark, true, ok()).await.unwrap());
@@ -1661,6 +1684,43 @@ mod tests {
             let nowhere = Mark::default();
             assert!(!flip_mute(&nowhere, true, ok()).await.unwrap() && !nowhere.get());
         });
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn mute_is_not_pressed_without_the_time_to_let_go_of_it() {
+        let folder = std::env::temp_dir().join(format!("squircast-mute-late-{}", std::process::id()));
+        let load = || Mark::load(Some(&folder), "muted", "A");
+        let mark = load();
+        mark.set(true).unwrap();
+        let presses = Cell::new(0);
+        let unmute = |left: Duration| {
+            let press = async {
+                presses.set(presses.get() + 1);
+                Ok(())
+            };
+            wait(flip_mute(&mark, false, Some(Instant::now() + left), press)).unwrap()
+        };
+        assert!(!unmute(Duration::from_millis(40)));
+        assert!(presses.get() == 0 && mark.get() && load().get(), "undone on the next connection");
+        assert!(unmute(Duration::from_secs(1)));
+        assert!(presses.get() == 1 && !mark.get() && !load().get());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_mute_mark_stuck_on_disk_is_cleared_without_another_press() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let folder = std::env::temp_dir().join(format!("squircast-mute-stuck-{}", std::process::id()));
+        let load = || Mark::load(Some(&folder), "muted", "A");
+        let mark = load();
+        mark.set(true).unwrap();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(folder.join("muted-A")).unwrap();
+        assert!(wait(flip_mute(&mark, false, None, async { Ok(()) })).unwrap());
+        assert!(load().get(), "the file is held");
+        drop(held);
+        assert!(!wait(flip_mute(&mark, false, None, async { panic!("a second press would mute it") })).unwrap());
+        assert!(!load().get());
         std::fs::remove_dir_all(folder).unwrap();
     }
 

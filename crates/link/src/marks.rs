@@ -10,6 +10,8 @@ use std::rc::Rc;
 pub struct Mark {
     file: Option<PathBuf>,
     on: Cell<bool>,
+    /// What the file says; differs from `on` after a write that failed.
+    saved: Cell<bool>,
     value: Cell<Option<f64>>,
     /// Where an undoing that was cut short had got to. Not kept in the file.
     partway: Cell<Option<f64>>,
@@ -20,9 +22,12 @@ impl Mark {
         // The id becomes part of a file name.
         let safe = !udid.is_empty() && udid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
         let file = folder.filter(|_| safe).map(|f| f.join(format!("{what}-{udid}")));
-        let on = Cell::new(file.as_ref().is_some_and(|f| f.exists()));
+        // The file being there is the mark, whatever is in it: it is only made before a change.
+        let on = file.as_ref().is_some_and(|f| f.exists());
         let value = file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()?.parse().ok());
-        Self { file, on, value: Cell::new(value), partway: Cell::new(None) }
+        // Damaged: as if it had not been known. "inf" is a number too, and would be pressed for ever.
+        let value = value.filter(|v| (0.0..=1.0).contains(v));
+        Self { file, on: Cell::new(on), saved: Cell::new(on), value: Cell::new(value), partway: Cell::new(None) }
     }
 
     /// How it was before the change, if that was known.
@@ -41,36 +46,42 @@ impl Mark {
     /// Marks the change and remembers how it was before. While it is on, the first answer stays.
     pub fn set_from(&self, before: Option<f64>) -> std::io::Result<()> {
         self.partway.set(None);
-        if self.on.get() {
-            return Ok(());
+        if !self.on.get() {
+            self.value.set(before);
         }
-        self.value.set(before);
-        self.set(true)?;
-        match (before, self.file.as_ref()) {
-            (Some(v), Some(file)) => std::fs::write(file, v.to_string()),
-            _ => Ok(()),
-        }
+        self.set(true)
     }
 
     pub fn get(&self) -> bool {
         self.on.get()
     }
 
-    /// Changes it. An error means that it will be forgotten when the app ends.
+    /// Changes it. An error means that the file still says the opposite; setting it again, also to
+    /// the same, tries again.
     pub fn set(&self, on: bool) -> std::io::Result<()> {
-        if self.on.replace(on) == on {
+        let same = self.on.replace(on) == on;
+        if same && (self.file.is_none() || self.saved.get() == on) {
             return Ok(());
         }
         if !on {
             self.value.set(None);
             self.partway.set(None);
         }
+        self.save(on)?;
+        self.saved.set(on);
+        Ok(())
+    }
+
+    fn save(&self, on: bool) -> std::io::Result<()> {
         let file = self.file.as_ref().ok_or(std::io::ErrorKind::NotFound)?;
         if on {
             if let Some(folder) = file.parent() {
                 std::fs::create_dir_all(folder)?;
             }
-            return std::fs::write(file, "");
+            // Whole or not at all.
+            let part = file.with_extension("part");
+            std::fs::write(&part, self.value.get().map(|v| v.to_string()).unwrap_or_default())?;
+            return std::fs::rename(part, file);
         }
         match std::fs::remove_file(file) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
@@ -144,6 +155,37 @@ mod tests {
         assert_eq!(load().before(), Some(0.59), "the app was started again");
         mark.set(false).unwrap();
         assert_eq!((mark.before(), load().before()), (None, None));
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_mark_still_counts_but_its_level_does_not() {
+        let folder = std::env::temp_dir().join(format!("squircast-damaged-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let load = || Mark::load(Some(&folder), "dimmed", "0000-A");
+        std::fs::write(folder.join("dimmed-0000-A.part"), "0.5").unwrap();
+        assert!(!load().get(), "cut off before the change was made");
+        for text in [&b""[..], b"\0\0\0\0", b"\xff\xfe", b"0.5x", b"NaN", b"inf", b"-0.1", b"59"] {
+            std::fs::write(folder.join("dimmed-0000-A"), text).unwrap();
+            assert_eq!((load().get(), load().before()), (true, None), "{text:?}");
+        }
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_mark_that_could_not_be_removed_is_removed_the_next_time() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let folder = std::env::temp_dir().join(format!("squircast-stuck-{}", std::process::id()));
+        let load = || Mark::load(Some(&folder), "muted", "0000-A");
+        let mark = load();
+        mark.set(true).unwrap();
+        // As a virus scanner may: open without letting others delete it.
+        let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(folder.join("muted-0000-A")).unwrap();
+        assert!(mark.set(false).is_err());
+        assert!(!mark.get() && load().get(), "the next start would press Mute on a phone that is not muted");
+        drop(held);
+        mark.set(false).unwrap();
+        assert!(!load().get());
         std::fs::remove_dir_all(folder).unwrap();
     }
 

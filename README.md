@@ -131,7 +131,7 @@ The log is `%LOCALAPPDATA%\squircast\log` (the run before it is `log.old`). Afte
 - **Without HEVC Video Extensions** the picture comes as H.264. This is newer and less tried than HEVC.
 - Until the PC and the iPhone are set up, the window lists what is there and what is missing.
 - **Dimming** works by pressing the phone's brightness keys. The screen can flash or brighten, mostly because auto-brightness raises it again; SquirCast then dims it again. When it ends, the brightness goes back to within one step of where it was; if the phone does not report its level, to about half.
-- **Silencing uses the phone's Mute key**, which toggles. If you change mute on the phone while connected, it can get out of step and end up the wrong way round. Press Mute once on the phone, or turn the option off.
+- **Silencing uses the phone's Mute key**, which toggles. The phone does not say whether it is muted, so SquirCast only remembers its own presses. If you change mute or volume on the phone while connected, or a press gets lost, it can end up the wrong way round and stays so. To set it right while connected: turn the option off, raise the volume with the phone's button until you hear it, then turn the option on again.
 - **Lip sync** between sound and picture can be slightly off, especially after a stall or on weak Wi-Fi. It has not been measured.
 - Wi-Fi is less smooth than the cable on a weak network.
 - The installer and program are **not signed** (see SmartScreen above).
