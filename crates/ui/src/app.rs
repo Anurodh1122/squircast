@@ -23,12 +23,14 @@ use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Shell::{FOLDERID_Pictures, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::*;
 use windows::Win32::System::Ole::CF_UNICODETEXT;
+use windows::Win32::System::RemoteDesktop::{NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -37,6 +39,9 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::PCWSTR;
 
 const WM_LINK: u32 = WM_APP + 1;
+/// Ctrl+Alt+Shift+H, from any program. The text of the option names it too.
+const HOTKEY_ID: i32 = 1;
+const HOTKEY_MODS: HOT_KEY_MODIFIERS = HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0 | MOD_SHIFT.0 | MOD_NOREPEAT.0);
 /// Finger travel for one wheel notch, in dips.
 const NOTCH_DIP: f32 = 70.0;
 /// How long a right click holds the finger down: iOS opens its menus at about half a second.
@@ -47,6 +52,8 @@ const PAD_WHEEL_BLOCK: f32 = 1.5;
 const TOAST: f32 = 2.0;
 const TOAST_FADE: f32 = 0.3;
 
+/// More pictures waiting than this (half a second) are not caught up on.
+const BACKLOG: usize = 30;
 /// How often the PC is looked at again while the setup list is up.
 const SETUP_AGAIN: std::time::Duration = std::time::Duration::from_secs(3);
 /// How long until a missing video decoder is looked for again.
@@ -76,7 +83,7 @@ pub enum System {
     Wake,
     /// Signing out, shutting down or restarting.
     End,
-    /// Turned off and on again from the tray.
+    /// Turned off and on again from the tray, or by locking and unlocking the PC.
     Off,
     On,
 }
@@ -87,6 +94,8 @@ struct Msg {
     msg: u32,
     wp: usize,
     lp: isize,
+    /// As they were when the message came: by the time it is handled they may be up again.
+    mods: Mods,
 }
 
 thread_local! {
@@ -96,7 +105,12 @@ thread_local! {
 }
 
 fn push(msg: u32, wp: usize, lp: isize) {
-    QUEUE.with(|q| q.borrow_mut().push_back(Msg { msg, wp, lp }));
+    QUEUE.with(|q| q.borrow_mut().push_back(Msg { msg, wp, lp, mods: mods_now() }));
+}
+
+/// The modifiers as of the message that is being dispatched.
+fn mods_now() -> Mods {
+    Mods { ctrl: key_down(VK_CONTROL), shift: key_down(VK_SHIFT), alt: key_down(VK_MENU) }
 }
 
 fn system(s: System) {
@@ -111,7 +125,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
     unsafe {
         match msg {
             WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_MOUSEMOVE | WM_MOUSELEAVE | WM_MOUSEWHEEL | WM_MOUSEHWHEEL
-            | WM_KEYDOWN | WM_KEYUP | WM_CHAR | WM_KILLFOCUS | WM_CAPTURECHANGED | WM_LINK | WM_DISPLAYCHANGE | WM_CLOSE | WM_DROPFILES | WM_SHELL => {
+            | WM_KEYDOWN | WM_KEYUP | WM_CHAR | WM_KILLFOCUS | WM_CAPTURECHANGED | WM_LINK | WM_DISPLAYCHANGE | WM_CLOSE | WM_DROPFILES | WM_SHELL | WM_HOTKEY | WM_WTSSESSION_CHANGE | menu::WM_MENU => {
                 push(msg, wp.0, lp.0);
                 LRESULT(0)
             }
@@ -159,6 +173,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 LRESULT(0)
             }
             WM_DESTROY => {
+                let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID);
+                let _ = WTSUnRegisterSessionNotification(hwnd);
                 PostQuitMessage(0);
                 LRESULT(0)
             }
@@ -211,6 +227,8 @@ struct App {
     screen: Option<(u32, u32)>,
     aspect: f32,
     last_keyframe_request: Option<Instant>,
+    /// Pictures were dropped: the ones up to the next key frame are of no use.
+    wait_key: bool,
     state: LinkState,
     name: String,
     /// What the connection last stopped at, and how the stream's phone is reached.
@@ -229,6 +247,10 @@ struct App {
     width: Spring,
     /// Degrees, unwrapped so the animation takes the short way round.
     angle: Spring,
+    /// The phone's own reported rotation, before the user's extra turn below.
+    phone_angle: u16,
+    /// A software-only extra turn on top of the phone's rotation (Ctrl+R): 0, 90, 180 or 270.
+    extra_angle: u16,
     /// Screen position of the phone's centre.
     center: (f32, f32),
 
@@ -267,6 +289,8 @@ struct App {
     /// The ticked menu lines, shared likewise.
     options: shell::Flags,
     tray: Option<Tray>,
+    /// The three dots' menu, while it is open.
+    menu: Option<menu::Open>,
     hidden: bool,
     /// Turned off: hidden, and no phone is looked for. Shared with the tray.
     off: Arc<AtomicBool>,
@@ -275,6 +299,8 @@ struct App {
     muted: Arc<AtomicBool>,
     /// The last picture from the phone (hash) and the clipboard's sequence number after it.
     picture: Option<(u64, u32)>,
+    /// The clipboard's text; the tests do not read the real one.
+    clipboard: fn(HWND) -> Option<String>,
 }
 
 fn lo_hi(lp: isize) -> (i32, i32) {
@@ -366,6 +392,7 @@ impl App {
             screen: None,
             aspect: ASPECT,
             last_keyframe_request: None,
+            wait_key: false,
             state: LinkState::Searching,
             name: String::new(),
             need: None,
@@ -381,6 +408,8 @@ impl App {
             dpi: 1.0,
             width: Spring::at(1.0),
             angle: Spring::at(0.0),
+            phone_angle: 0,
+            extra_angle: 0,
             center: (0.0, 0.0),
             bar_alpha: 0.0,
             bar_wanted: false,
@@ -409,11 +438,13 @@ impl App {
             options: Arc::new(settings.options.map(AtomicBool::new)),
             settings,
             tray: None,
+            menu: None,
             hidden: false,
             off: Arc::default(),
             muted,
             toast: None,
             picture: None,
+            clipboard: clipboard_get,
         }
     }
 
@@ -489,6 +520,12 @@ impl App {
         if i == settings::ON_TOP {
             self.apply_on_top();
         }
+        if i == settings::HIDE_FROM_CAPTURE {
+            self.apply_hide_from_capture();
+        }
+        if i == settings::GLOBAL_HOTKEY {
+            self.apply_global_hotkey();
+        }
         if let Some(input) = option_input(i, on) {
             self.send(input);
         }
@@ -498,6 +535,23 @@ impl App {
     fn apply_on_top(&self) {
         let band = if self.option(settings::ON_TOP) { HWND_TOPMOST } else { HWND_NOTOPMOST };
         let _ = unsafe { SetWindowPos(self.hwnd, Some(band), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) };
+    }
+
+    /// Windows gives no guarantee here, so the menu calls this "hide", not "protect". Off by
+    /// default: others showing the phone on purpose (screen share, recording) must opt in to lose it.
+    fn apply_hide_from_capture(&self) {
+        let affinity = if self.option(settings::HIDE_FROM_CAPTURE) { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE };
+        let _ = unsafe { SetWindowDisplayAffinity(self.hwnd, affinity) };
+        unsafe { let _ = DwmFlush(); }
+    }
+
+    fn apply_global_hotkey(&mut self) {
+        if !self.option(settings::GLOBAL_HOTKEY) {
+            let _ = unsafe { UnregisterHotKey(Some(self.hwnd), HOTKEY_ID) };
+        } else if let Err(e) = unsafe { RegisterHotKey(Some(self.hwnd), HOTKEY_ID, HOTKEY_MODS, VK_H.0 as u32) } {
+            self.log(format_args!("global shortcut: {e}"));
+            self.notice("Another program uses Ctrl+Alt+Shift+H".into());
+        }
     }
 
     /// Ctrl+S: the phone's screen, saved in Pictures and put on the clipboard.
@@ -539,6 +593,7 @@ impl App {
 
     fn quit(&mut self) {
         self.remember();
+        self.cancel_menu();
         // Nothing may be drawn into a window that is gone.
         self.hidden = true;
         let _ = unsafe { DestroyWindow(self.hwnd) };
@@ -562,6 +617,7 @@ impl App {
     fn turn_off(&mut self) {
         // Before the session ends, so that nothing stays held down on the phone.
         self.lift_all();
+        self.cancel_menu();
         self.remember();
         self.off.store(true, Ordering::Relaxed);
         self.hidden = true;
@@ -590,6 +646,15 @@ impl App {
         }
     }
 
+    /// The global shortcut. A minimized window counts as hidden.
+    fn show_or_hide(&mut self) {
+        if self.hidden || unsafe { IsIconic(self.hwnd) }.as_bool() {
+            self.show();
+        } else {
+            self.turn_off();
+        }
+    }
+
     fn notice(&mut self, text: String) {
         self.log(format_args!("notice {text}"));
         self.toast = Some((text, Instant::now()));
@@ -610,6 +675,19 @@ impl App {
 
     fn set_rotation(&mut self, deg: u16) {
         self.log(format_args!("rotation {deg}"));
+        self.phone_angle = deg;
+        self.turn_to((deg + self.extra_angle) % 360);
+    }
+
+    /// Ctrl+R: an extra 90-degree turn of the picture only, on top of whatever the phone
+    /// itself reports. Does not tell the phone anything; a letterboxed video is the use case.
+    fn cycle_rotation(&mut self) {
+        self.extra_angle = (self.extra_angle + 90) % 360;
+        self.notice(format!("Picture rotated {}\u{b0}", self.extra_angle));
+        self.turn_to((self.phone_angle + self.extra_angle) % 360);
+    }
+
+    fn turn_to(&mut self, deg: u16) {
         let turn = (deg as f32 - self.angle.target + 180.0).rem_euclid(360.0) - 180.0;
         if turn != 0.0 {
             self.lift_all();
@@ -737,11 +815,27 @@ impl App {
         let _ = unsafe { ReleaseCapture() };
     }
 
+    fn cancel_menu(&self) {
+        if let Some(m) = &self.menu {
+            m.cancel();
+        }
+    }
+
     fn menu(&mut self) {
         let _ = unsafe { ReleaseCapture() };
+        // One at a time.
+        if self.menu.is_some() {
+            return;
+        }
         let bar = self.view().bar;
         let on = std::array::from_fn(|i| self.option(i));
-        match menu::show(self.hwnd, bar.x + bar.w, bar.y + bar.h, on, &self.status()) {
+        self.menu = menu::show(self.hwnd, bar.x + bar.w, bar.y + bar.h, on, self.status());
+    }
+
+    /// The menu has closed.
+    fn picked(&mut self, id: usize) {
+        self.menu = None;
+        match menu::pick(id) {
             Some(Pick::Key(vk)) => self.key(vk, true, Mods { ctrl: true, shift: false, alt: false }),
             Some(Pick::Option(i)) => self.toggle(i),
             None => {}
@@ -828,8 +922,9 @@ impl App {
                     return self.notice(if !was { "Sound off" } else { "Sound on" }.into());
                 }
                 0x53 => return self.screenshot_to_pictures(),
+                0x52 => return self.cycle_rotation(),
                 0x56 => {
-                    if let Some(t) = clipboard_get(self.hwnd).filter(|t| !t.is_empty()) {
+                    if let Some(t) = (self.clipboard)(self.hwnd).filter(|t| !t.is_empty()) {
                         self.send(Input::Paste(t));
                     } else if let Some(png) = clip::get_image(self.hwnd) {
                         self.send(Input::PasteImage(png));
@@ -973,8 +1068,43 @@ impl App {
         self.dirty = true;
     }
 
+    fn request_key_frame(&mut self) {
+        if self.last_keyframe_request.is_none_or(|t| t.elapsed().as_millis() > 500) {
+            self.last_keyframe_request = Some(Instant::now());
+            self.send(Input::KeyFrame);
+        }
+    }
+
+    /// What has come from the phone. After a stall the pictures before the last key frame are left
+    /// out: decoding them all would show the past in a burst.
+    fn incoming(&mut self) -> Vec<LinkEvent> {
+        let mut batch: Vec<LinkEvent> = self.events.try_iter().collect();
+        let waiting = batch.iter().filter(|e| matches!(e, LinkEvent::Video { .. })).count();
+        let late = waiting > BACKLOG;
+        let mut from = 0;
+        if late {
+            self.wait_key = true;
+            from = batch.iter().rposition(|e| matches!(e, LinkEvent::Video { keyframe: true, .. })).unwrap_or(batch.len());
+            self.log(format_args!("{waiting} pictures waiting, going on from {from}"));
+        }
+        let mut at = 0;
+        batch.retain(|e| {
+            at += 1;
+            let LinkEvent::Video { keyframe, .. } = e else { return true };
+            if *keyframe && at > from {
+                self.wait_key = false;
+            }
+            !self.wait_key
+        });
+        // Asked again while none comes.
+        if late || (self.wait_key && waiting > 0) {
+            self.request_key_frame();
+        }
+        batch
+    }
+
     fn link_events(&mut self) {
-        while let Ok(e) = self.events.try_recv() {
+        for e in self.incoming() {
             match e {
                 LinkEvent::State(s) => {
                     self.no_decoder = None;
@@ -1069,10 +1199,7 @@ impl App {
             Err(e) => {
                 // The same decoder carries on once a key frame arrives.
                 self.log(format_args!("decode: {e:#}"));
-                if self.last_keyframe_request.is_none_or(|t| t.elapsed().as_millis() > 500) {
-                    self.last_keyframe_request = Some(Instant::now());
-                    self.send(Input::KeyFrame);
-                }
+                self.request_key_frame();
             }
         }
     }
@@ -1080,7 +1207,6 @@ impl App {
     fn handle(&mut self, m: Msg) {
         let (x, y) = lo_hi(m.lp);
         let (x, y) = (x as f32, y as f32);
-        let mods = Mods { ctrl: key_down(VK_CONTROL), shift: key_down(VK_SHIFT), alt: key_down(VK_MENU) };
         match m.msg {
             WM_LBUTTONDOWN => self.mouse_down(x, y),
             WM_LBUTTONUP => self.mouse_up(x, y),
@@ -1104,6 +1230,7 @@ impl App {
                 self.pad_frame(PadFrame { fingers: m.wp as u32, ..f });
             }
             WM_CLOSE => self.close(),
+            WM_HOTKEY => self.show_or_hide(),
             WM_SHELL => match m.wp {
                 shell::CMD_SHOW => self.show(),
                 shell::CMD_POWER => {
@@ -1121,6 +1248,20 @@ impl App {
                     if let Some(i) = cmd.checked_sub(shell::CMD_OPTION).filter(|&i| i < settings::OPTIONS.len()) {
                         self.toggle(i);
                     }
+                }
+            },
+            WM_WTSSESSION_CHANGE => match m.wp as u32 {
+                WTS_SESSION_LOCK if !self.off.load(Ordering::Relaxed) => {
+                    eprintln!("ui: PC locked, ending the session");
+                    self.lift_all();
+                    system(System::Off);
+                }
+                WTS_SESSION_UNLOCK if !self.off.load(Ordering::Relaxed) => {
+                    eprintln!("ui: PC unlocked, connecting again");
+                    system(System::On);
+                }
+                wp => {
+                    eprintln!("ui: session change {wp} ignored (off={})", self.off.load(Ordering::Relaxed));
                 }
             },
             WM_DROPFILES => {
@@ -1144,12 +1285,13 @@ impl App {
                 }
                 self.drop_files(files);
             }
-            WM_KEYDOWN => self.key(m.wp as u16, true, mods),
-            WM_KEYUP => self.key(m.wp as u16, false, mods),
+            WM_KEYDOWN => self.key(m.wp as u16, true, m.mods),
+            WM_KEYUP => self.key(m.wp as u16, false, m.mods),
             WM_CHAR => self.character(m.wp as u16),
             WM_KILLFOCUS => self.lift_all(),
             WM_CAPTURECHANGED => {
-                if m.lp != self.hwnd.0 as isize && (self.touch.is_some() || self.drag.is_some()) {
+                // An earlier click's release may be told only after the next click took the mouse again.
+                if unsafe { GetCapture() } != self.hwnd && (self.touch.is_some() || self.drag.is_some()) {
                     self.lift_all();
                 }
             }
@@ -1167,6 +1309,7 @@ impl App {
                 self.set_zoom(self.zoom);
             }
             WM_LINK => self.link_events(),
+            menu::WM_MENU => self.picked(m.wp),
             _ => {}
         }
     }
@@ -1221,7 +1364,9 @@ impl App {
     }
 
     fn bar_goal(&self) -> f32 {
-        if self.bar_wanted || self.drag.is_some() { 1.0 } else { 0.0 }
+        // The title bar does not go while its menu is open.
+        let held = self.menu.is_some() && self.bar_alpha > 0.0;
+        if self.bar_wanted || self.drag.is_some() || held { 1.0 } else { 0.0 }
     }
 
     fn tick(&mut self) {
@@ -1540,6 +1685,9 @@ pub fn run(
         )
         .context("window")?
     };
+    if let Err(e) = unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) } {
+        eprintln!("ui: locking the PC will not end the session: {e}");
+    }
 
     let pos = std::env::var("MIRROR_POS").ok().and_then(|s| {
         let (a, b) = s.split_once(',')?;
@@ -1577,7 +1725,7 @@ pub fn run(
     let quiet = muted.clone();
     std::thread::spawn(move || {
         while let Ok(e) = events.recv() {
-            // Not through the window's thread: drawing, a menu or the clipboard would hold it up.
+            // Not through the window's thread: drawing or the clipboard would hold it up.
             if let LinkEvent::Audio(a) = &e {
                 if !quiet.load(Ordering::Relaxed) {
                     on_audio(a);
@@ -1602,6 +1750,8 @@ pub fn run(
     app.tray = Some(shell::tray(hwnd, app.options.clone(), app.off.clone()));
     app.hidden = start_off;
     app.apply_on_top();
+    app.apply_hide_from_capture();
+    app.apply_global_hotkey();
     // The phone is told what was saved.
     for (i, on) in settings.options.into_iter().enumerate() {
         if let Some(input) = option_input(i, on) {
@@ -1695,6 +1845,22 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_r_turns_the_picture_without_telling_the_phone() {
+        let (mut a, _sent) = app(HWND::default());
+        a.set_rotation(0);
+        assert_eq!(a.angle.target, 0.0);
+        a.key(0x52, true, Mods { ctrl: true, ..Mods::default() });
+        assert_eq!(a.angle.target, 90.0, "one press turns the picture 90 degrees");
+        // The phone reporting its own (unchanged) rotation does not undo the extra turn.
+        a.set_rotation(0);
+        assert_eq!(a.angle.target, 90.0, "the extra turn stays on top of whatever the phone reports");
+        a.key(0x52, true, Mods { ctrl: true, ..Mods::default() });
+        a.key(0x52, true, Mods { ctrl: true, ..Mods::default() });
+        a.key(0x52, true, Mods { ctrl: true, ..Mods::default() });
+        assert_eq!(a.angle.target, 360.0, "four presses are back where it started");
+    }
+
+    #[test]
     fn a_right_click_never_puts_a_second_finger_down() {
         let (mut a, sent) = app(HWND::default());
         let l = a.view();
@@ -1708,6 +1874,107 @@ mod tests {
         std::thread::sleep(LONG_PRESS);
         a.end_long_press();
         assert_eq!(phases(&sent), [Phase::Up]);
+    }
+
+    /// Handles what is queued, as the main loop does.
+    fn handle_queued(a: &mut App) {
+        while let Some(m) = QUEUE.with(|q| q.borrow_mut().pop_front()) {
+            a.handle(m);
+        }
+    }
+
+    #[test]
+    fn a_shortcut_counts_with_the_modifiers_it_was_pressed_with() {
+        let (mut a, sent) = app(HWND::default());
+        a.clipboard = |_| Some("text".into());
+        // This thread's own key state; nothing is typed on the desktop.
+        let ctrl = |down: bool| {
+            let mut keys = [0u8; 256];
+            keys[VK_CONTROL.0 as usize] = if down { 0x80 } else { 0 };
+            unsafe { SetKeyboardState(&keys) }.unwrap();
+        };
+        let v = |msg| wndproc(HWND::default(), msg, WPARAM(0x56), LPARAM(0));
+        ctrl(true);
+        v(WM_KEYDOWN);
+        ctrl(false);
+        v(WM_KEYUP);
+        handle_queued(&mut a);
+        assert_eq!(sent.try_iter().collect::<Vec<_>>(), [Input::Paste("text".into())]);
+        v(WM_KEYDOWN);
+        ctrl(true);
+        handle_queued(&mut a);
+        assert_eq!(sent.try_iter().count(), 0, "Ctrl pressed only after the V");
+        ctrl(false);
+    }
+
+    #[test]
+    fn a_second_click_in_the_same_pass_keeps_its_finger_down() {
+        let class = windows::core::w!("SquircastTestClicks");
+        let hwnd = unsafe {
+            RegisterClassExW(&WNDCLASSEXW { cbSize: size_of::<WNDCLASSEXW>() as u32, lpfnWndProc: Some(wndproc), lpszClassName: class, ..Default::default() });
+            CreateWindowExW(Default::default(), class, None, WS_POPUP, 0, 0, 100, 100, None, None, None, None)
+        }
+        .unwrap();
+        let (mut a, sent) = app(hwnd);
+        QUEUE.with(|q| q.borrow_mut().clear());
+        let l = a.view();
+        let mouse = |msg, dx: i32| wndproc(hwnd, msg, WPARAM(0), LPARAM(((l.cy as isize) << 16) | (l.cx as i32 + dx) as isize));
+        mouse(WM_LBUTTONDOWN, 0);
+        mouse(WM_LBUTTONUP, 0);
+        mouse(WM_LBUTTONDOWN, 0);
+        handle_queued(&mut a);
+        assert_eq!(phases(&sent), [Phase::Down, Phase::Up, Phase::Down], "the first click's release is not the second's");
+        mouse(WM_MOUSEMOVE, 20);
+        mouse(WM_LBUTTONUP, 20);
+        handle_queued(&mut a);
+        assert_eq!(phases(&sent), [Phase::Move, Phase::Up], "the drag goes on to its own release");
+        for _ in 0..2 {
+            mouse(WM_LBUTTONDOWN, 0);
+            mouse(WM_LBUTTONUP, 0);
+        }
+        handle_queued(&mut a);
+        assert_eq!(phases(&sent), [Phase::Down, Phase::Up, Phase::Down, Phase::Up]);
+        // The mouse is really taken away.
+        mouse(WM_LBUTTONDOWN, 0);
+        handle_queued(&mut a);
+        unsafe { ReleaseCapture() }.unwrap();
+        handle_queued(&mut a);
+        assert_eq!(phases(&sent), [Phase::Down, Phase::Up]);
+        unsafe { DestroyWindow(hwnd) }.unwrap();
+    }
+
+    #[test]
+    fn after_a_stall_only_the_pictures_from_the_last_key_frame_are_decoded() {
+        let (mut a, sent) = app(HWND::default());
+        let (tx, rx) = mpsc::channel();
+        a.events = rx;
+        // Queues pictures `from..to`; what is left of them, and whether a key frame was asked for.
+        let mut stall = |from: u64, to: u64, keys: &[u64]| {
+            for n in from..to {
+                tx.send(LinkEvent::Video { data: vec![0; 8], keyframe: keys.contains(&n), pts_us: n }).unwrap();
+            }
+            tx.send(LinkEvent::Rotation(0)).unwrap();
+            a.last_keyframe_request = None;
+            let mut left = a.incoming();
+            assert!(matches!(left.pop(), Some(LinkEvent::Rotation(0))), "only pictures are dropped");
+            let left: Vec<u64> = left.iter().map(|e| if let LinkEvent::Video { pts_us, .. } = e { *pts_us } else { panic!("{e:?}") }).collect();
+            (left, sent.try_iter().any(|i| i == Input::KeyFrame))
+        };
+        assert_eq!(stall(0, 200, &[0, 90, 180]), ((180..200).collect(), true));
+        assert_eq!(stall(200, 230, &[]), ((200..230).collect(), false), "a few are caught up on");
+        assert_eq!(stall(300, 500, &[]), (vec![], true));
+        assert_eq!(stall(500, 510, &[]), (vec![], true), "useless without the dropped ones; asked again");
+        assert_eq!(stall(510, 520, &[515]), ((515..520).collect(), false));
+    }
+
+    #[test]
+    fn a_line_picked_in_the_menu_is_done_when_the_answer_comes() {
+        let (mut a, sent) = app(HWND::default());
+        wndproc(HWND::default(), menu::WM_MENU, WPARAM(1), LPARAM(0));
+        wndproc(HWND::default(), menu::WM_MENU, WPARAM(0), LPARAM(0));
+        handle_queued(&mut a);
+        assert_eq!(sent.try_iter().collect::<Vec<_>>(), [Input::Button(Button::Home)]);
+        assert!(a.menu.is_none());
     }
 
     #[test]
@@ -1769,6 +2036,45 @@ mod tests {
     }
 
     #[test]
+    fn locking_ends_the_session_lifts_held_input_and_unlocking_starts_it_again() {
+        let (mut a, sent) = app(HWND::default());
+        let seen = std::rc::Rc::new(RefCell::new(Vec::new()));
+        let log = seen.clone();
+        SYSTEM.with(|f| *f.borrow_mut() = Some(Box::new(move |s| log.borrow_mut().push(s))));
+        let l = a.view();
+        a.right_down(l.cx, l.cy);
+        let tell = |wp: u32| wndproc(HWND::default(), WM_WTSSESSION_CHANGE, WPARAM(wp as usize), LPARAM(0));
+        assert_eq!(tell(WTS_SESSION_LOCK), LRESULT(0));
+        handle_queued(&mut a);
+        assert_eq!(*seen.borrow(), [System::Off]);
+        assert!(sent.try_iter().any(|i| matches!(i, Input::Touch { phase: Phase::Up, .. })), "no finger stays held on the phone");
+        assert_eq!(tell(WTS_SESSION_UNLOCK), LRESULT(0));
+        handle_queued(&mut a);
+        assert_eq!(*seen.borrow(), [System::Off, System::On]);
+        tell(WTS_SESSION_LOGON);
+        handle_queued(&mut a);
+        assert_eq!(seen.borrow().len(), 2, "other session changes do nothing");
+    }
+
+    #[test]
+    fn unlocking_does_not_turn_on_what_was_turned_off() {
+        let (mut a, _sent) = app(HWND::default());
+        let seen = std::rc::Rc::new(RefCell::new(Vec::new()));
+        let log = seen.clone();
+        SYSTEM.with(|f| *f.borrow_mut() = Some(Box::new(move |s| log.borrow_mut().push(s))));
+        a.off.store(true, Ordering::Relaxed);
+        let tell = |wp: u32| wndproc(HWND::default(), WM_WTSSESSION_CHANGE, WPARAM(wp as usize), LPARAM(0));
+        tell(WTS_SESSION_LOCK);
+        tell(WTS_SESSION_UNLOCK);
+        handle_queued(&mut a);
+        assert!(!seen.borrow().contains(&System::On));
+        a.off.store(false, Ordering::Relaxed);
+        tell(WTS_SESSION_UNLOCK);
+        handle_queued(&mut a);
+        assert_eq!(seen.borrow().last(), Some(&System::On));
+    }
+
+    #[test]
     fn turning_off_lifts_the_finger_and_showing_turns_on_again() {
         let (mut a, sent) = app(HWND::default());
         let told = std::rc::Rc::new(RefCell::new(Vec::new()));
@@ -1776,7 +2082,7 @@ mod tests {
         SYSTEM.with(|f| *f.borrow_mut() = Some(Box::new(move |s| log.borrow_mut().push(s))));
         let l = a.view();
         a.right_down(l.cx, l.cy);
-        let shell_command = |cmd| Msg { msg: WM_SHELL, wp: cmd, lp: 0 };
+        let shell_command = |cmd| Msg { msg: WM_SHELL, wp: cmd, lp: 0, mods: Mods::default() };
         a.handle(shell_command(shell::CMD_POWER));
         assert_eq!(phases(&sent), [Phase::Down, Phase::Up]);
         assert!(a.off.load(Ordering::Relaxed) && a.hidden && !a.spinning());
@@ -1804,6 +2110,64 @@ mod tests {
     fn ticked_lines_tell_the_phone() {
         assert_eq!(option_input(settings::DIM, false), Some(Input::SetDim(false)));
         assert_eq!(option_input(settings::LOCK_ON_EXIT, true), Some(Input::SetLockOnExit(true)));
+    }
+
+    #[test]
+    fn hide_from_capture_is_a_pc_only_setting_off_by_default_and_toggles() {
+        let (mut a, sent) = app(HWND::default());
+        assert!(!a.option(settings::HIDE_FROM_CAPTURE), "off by default: others showing the phone on purpose opt in");
+        // Not told to the phone: it has nothing to do with this.
+        assert_eq!(option_input(settings::HIDE_FROM_CAPTURE, true), None);
+        a.toggle(settings::HIDE_FROM_CAPTURE);
+        assert!(a.option(settings::HIDE_FROM_CAPTURE));
+        assert_eq!(sent.try_iter().count(), 0, "no Input was sent for this one");
+        a.toggle(settings::HIDE_FROM_CAPTURE);
+        assert!(!a.option(settings::HIDE_FROM_CAPTURE));
+    }
+
+    #[test]
+    fn global_hotkey_is_a_pc_only_setting_off_by_default_and_is_given_back() {
+        // Fails while something else holds the combination, such as a SquirCast in use on this PC.
+        let free = || unsafe {
+            let ok = RegisterHotKey(None, HOTKEY_ID + 1, HOTKEY_MODS, VK_H.0 as u32).is_ok();
+            let _ = UnregisterHotKey(None, HOTKEY_ID + 1);
+            ok
+        };
+        let was_free = free();
+        let hwnd = unsafe { CreateWindowExW(Default::default(), windows::core::w!("STATIC"), None, WS_POPUP, 0, 0, 0, 0, None, None, None, None) }.unwrap();
+        let (mut a, sent) = app(hwnd);
+        assert!(!a.option(settings::GLOBAL_HOTKEY));
+        a.apply_global_hotkey();
+        assert_eq!(free(), was_free, "off: nothing is taken");
+        assert_eq!(option_input(settings::GLOBAL_HOTKEY, true), None);
+        a.toggle(settings::GLOBAL_HOTKEY);
+        assert!(a.option(settings::GLOBAL_HOTKEY) && !free());
+        assert_eq!(a.toast.is_some(), !was_free, "a combination that is taken is told");
+        a.toggle(settings::GLOBAL_HOTKEY);
+        assert!(!a.option(settings::GLOBAL_HOTKEY));
+        assert_eq!(free(), was_free, "given back when turned off");
+        a.toggle(settings::GLOBAL_HOTKEY);
+        wndproc(hwnd, WM_DESTROY, WPARAM(0), LPARAM(0));
+        assert_eq!(free(), was_free, "given back when the window goes");
+        assert_eq!(sent.try_iter().count(), 0, "the phone is not told");
+        unsafe { DestroyWindow(hwnd) }.unwrap();
+    }
+
+    #[test]
+    fn the_global_hotkey_hides_and_shows_again() {
+        let (mut a, _sent) = app(HWND::default());
+        let told = std::rc::Rc::new(RefCell::new(Vec::new()));
+        let log = told.clone();
+        SYSTEM.with(|f| *f.borrow_mut() = Some(Box::new(move |s| log.borrow_mut().push(s))));
+        let mut press = || {
+            wndproc(HWND::default(), WM_HOTKEY, WPARAM(HOTKEY_ID as usize), LPARAM(0));
+            handle_queued(&mut a);
+            (a.hidden, a.off.load(Ordering::Relaxed))
+        };
+        assert_eq!(press(), (true, true));
+        assert_eq!(press(), (false, false));
+        assert_eq!(*told.borrow(), [System::Off, System::On]);
+        SYSTEM.with(|f| f.borrow_mut().take());
     }
 
     #[test]

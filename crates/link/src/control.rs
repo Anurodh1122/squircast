@@ -67,11 +67,6 @@ pub fn brighter() -> Vec<Step> {
     brightness(0x6F).to_vec()
 }
 
-/// From the minimum back up to about half.
-pub fn undim() -> Vec<Step> {
-    brightness(0x6F).repeat(8)
-}
-
 /// An edge drag between two points of the upright screen, about 60 samples a second.
 fn gesture(from: (f64, f64), to: (f64, f64), ms: u64, hold: u64, rotation: u16) -> Vec<Step> {
     let steps = (ms / 16).max(2);
@@ -195,7 +190,7 @@ mod tests {
     fn brightness_goes_down_a_step_and_back_to_the_middle() {
         let count = |steps: Vec<Step>, usage| steps.iter().filter(|s| **s == Step::Button(0x0C, usage, true)).count();
         assert_eq!((count(darker(), 0x70), count(darker(), 0x6F)), (1, 0));
-        assert_eq!((count(undim(), 0x6F), count(undim(), 0x70)), (8, 0));
+        assert_eq!((count(brighter(), 0x6F), count(brighter(), 0x70)), (1, 0));
     }
 
     #[test]

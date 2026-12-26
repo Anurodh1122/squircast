@@ -1,0 +1,1 @@
+Test keys made for crates/link/src/identity.rs. They belong to no real phone or computer: `phone` is the paired phone (`phone-v1` is the same key in an X.509 v1 certificate), `other` an impostor, `host` the PC.

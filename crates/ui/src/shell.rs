@@ -23,7 +23,7 @@ const CMD_AUTOSTART: usize = 4;
 /// Plus an index into `OPTIONS`.
 pub const CMD_OPTION: usize = 10;
 
-pub type Flags = Arc<[AtomicBool; 4]>;
+pub type Flags = Arc<[AtomicBool; OPTIONS.len()]>;
 
 const WM_TRAY: u32 = WM_APP;
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
@@ -125,6 +125,18 @@ pub fn media_foundation() -> bool {
 pub fn fatal(why: &str) {
     let text = wide(why);
     unsafe { MessageBoxW(None, PCWSTR(text.as_ptr()), w!("SquirCast"), MB_OK | MB_ICONERROR | MB_SETFOREGROUND) };
+}
+
+/// A yes or no question outside the mirror window.
+pub fn confirm(question: &str) -> bool {
+    let text = wide(question);
+    unsafe { MessageBoxW(None, PCWSTR(text.as_ptr()), w!("SquirCast"), MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND) == IDYES }
+}
+
+/// Opens a file in the program Windows has set for it.
+pub fn open_file(path: &std::path::Path) {
+    let path = wide(&path.to_string_lossy());
+    unsafe { ShellExecuteW(None, w!("open"), PCWSTR(path.as_ptr()), None, None, SW_SHOWNORMAL) };
 }
 
 fn run_command(exe: &str) -> String {

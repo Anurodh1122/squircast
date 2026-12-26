@@ -10,7 +10,7 @@ use mirror_core::LinkEvent;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::mpsc::Sender;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Largest picture carried either way.
 pub const MAX_IMAGE: usize = 30 << 20;
@@ -80,32 +80,69 @@ async fn resolve(adapter: &mut AdapterHandle, hs: &mut RsdHandshake, item: i64, 
     }
 }
 
-/// Reports what is copied on the phone until the connection ends.
-pub async fn watch(
-    mut watcher: PasteboardServiceClient<Box<dyn idevice::ReadWrite>>,
-    mut adapter: AdapterHandle,
-    mut hs: RsdHandshake,
-    ours: Ours,
-    events: Sender<LinkEvent>,
-) {
-    // Big items are only promised; pictures are then fetched one by one.
-    let policy = Some(DataInclusionPolicy::Threshold(1 << 20));
-    if watcher.set_change_notifications(true, GENERAL_PASTEBOARD, policy).await.is_err() {
+/// Waits between attempts, the last one repeated. Each connect holds up the whole tunnel, touch and
+/// picture included, so not faster.
+const PAUSES: [Duration; 3] = [Duration::from_secs(2), Duration::from_secs(5), Duration::from_secs(10)];
+/// A watcher that ran this long was fine: the next failure starts with the short wait again.
+const HEALTHY: Duration = Duration::from_secs(60);
+
+/// Runs `attempt` again each time it ends, and logs the reason it gives.
+async fn keep(mut attempt: impl AsyncFnMut() -> String, pauses: [Duration; 3]) {
+    let mut failures = 0;
+    loop {
+        let began = Instant::now();
+        let why = attempt().await;
+        if began.elapsed() > HEALTHY {
+            failures = 0;
+        }
+        let pause = pauses[failures.min(pauses.len() - 1)];
+        failures += 1;
+        eprintln!("link: phone clipboard not watched: {why}; again in {} s", pause.as_secs());
+        tokio::time::sleep(pause).await;
+    }
+}
+
+/// Reports what is copied on the phone for as long as the session lasts.
+pub async fn watch(mut adapter: AdapterHandle, mut hs: RsdHandshake, ours: Ours, events: Sender<LinkEvent>) {
+    // The list of services does not change during a session.
+    if !hs.services.contains_key(&*PasteboardServiceClient::<Box<dyn idevice::ReadWrite>>::rsd_service_name()) {
+        eprintln!("link: phone clipboard not watched: this iPhone does not offer it");
         return;
     }
-    while let Ok(snapshot) = watcher.recv_push().await {
+    keep(async || watch_once(&mut adapter, &mut hs, &ours, &events).await, PAUSES).await;
+}
+
+/// Connects and reports until something fails; returns what did.
+async fn watch_once(adapter: &mut AdapterHandle, hs: &mut RsdHandshake, ours: &Ours, events: &Sender<LinkEvent>) -> String {
+    let subscribe = async {
+        let mut watcher = PasteboardServiceClient::connect_rsd(adapter, hs).await?;
+        // Big items are only promised; pictures are then fetched one by one.
+        let policy = Some(DataInclusionPolicy::Threshold(1 << 20));
+        watcher.set_change_notifications(true, GENERAL_PASTEBOARD, policy).await?;
+        Ok::<_, idevice::IdeviceError>(watcher)
+    };
+    let mut watcher = match tokio::time::timeout(Duration::from_secs(5), subscribe).await {
+        Ok(Ok(w)) => w,
+        Ok(Err(e)) => return e.to_string(),
+        Err(_) => return "no answer".into(),
+    };
+    loop {
+        let snapshot = match watcher.recv_push().await {
+            Ok(s) => s,
+            Err(e) => return e.to_string(),
+        };
         // Format names only, never the content.
         let formats: Vec<&str> = snapshot.items.iter().flat_map(|i| i.data.iter().map(|e| e.uti.as_str())).collect();
         eprintln!("link: phone clipboard holds {formats:?}");
         if let Some(text) = snapshot.text() {
-            if fresh(&ours, text.as_bytes()) {
+            if fresh(ours, text.as_bytes()) {
                 let _ = events.send(LinkEvent::Clipboard(text));
             }
             continue;
         }
         let bytes = match image(&snapshot) {
             Some(Image::Inline(b)) => b.to_vec(),
-            Some(Image::Promised { item, uti }) => match resolve(&mut adapter, &mut hs, item, uti).await {
+            Some(Image::Promised { item, uti }) => match resolve(adapter, hs, item, uti).await {
                 Some(b) => b,
                 None => continue,
             },
@@ -117,7 +154,7 @@ pub async fn watch(
         };
         if bytes.len() > MAX_IMAGE {
             let _ = events.send(LinkEvent::Notice(TOO_LARGE.into()));
-        } else if fresh(&ours, &bytes) {
+        } else if fresh(ours, &bytes) {
             let _ = events.send(LinkEvent::ClipboardImage(bytes));
         }
     }
@@ -148,6 +185,48 @@ mod tests {
         assert_eq!(image(&promised(Some(5 << 20))), Some(Image::Promised { item: 0, uti: UTI_PNG }));
         assert_eq!(image(&promised(None)), Some(Image::Promised { item: 0, uti: UTI_PNG }));
         assert_eq!(image(&promised(Some(31 << 20))), Some(Image::TooLarge));
+    }
+
+    #[test]
+    fn a_watcher_that_fails_is_started_again() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let mut starts = 0;
+        let watcher = async || {
+            starts += 1;
+            if starts > 1 {
+                // Works from the second time on.
+                std::future::pending::<()>().await;
+            }
+            "connection reset".to_string()
+        };
+        rt.block_on(async {
+            let kept = keep(watcher, [Duration::from_millis(1); 3]);
+            assert!(tokio::time::timeout(Duration::from_millis(500), kept).await.is_err(), "it never gives up");
+        });
+        assert_eq!(starts, 2);
+    }
+
+    #[test]
+    fn a_watcher_that_keeps_failing_is_started_less_often() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let mut starts = Vec::new();
+        let watcher = async || {
+            starts.push(Instant::now());
+            if starts.len() == 5 {
+                std::future::pending::<()>().await;
+            }
+            "refused".to_string()
+        };
+        let pauses = [20, 50, 100].map(Duration::from_millis);
+        rt.block_on(async {
+            let _ = tokio::time::timeout(Duration::from_secs(2), keep(watcher, pauses)).await;
+        });
+        let waited: Vec<Duration> = starts.windows(2).map(|w| w[1] - w[0]).collect();
+        assert_eq!(waited.len(), 4);
+        for (waited, least) in waited.iter().zip([20, 50, 100, 100]) {
+            assert!(*waited >= Duration::from_millis(least), "{waited:?} for {least} ms");
+        }
+        assert_eq!(PAUSES.map(|p| p.as_secs()), [2, 5, 10]);
     }
 
     #[test]

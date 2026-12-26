@@ -35,7 +35,7 @@ SOFTWARE.
 
 ## Libraries and downloads
 
-- `idevice` (https://github.com/jkcoxson/idevice), MIT.
+- `idevice` (https://github.com/jkcoxson/idevice), MIT, changed: see `third_party/idevice/SQUIRCAST.md`.
 - The developer disk image is Apple's. It is not shipped; it is downloaded at run time from
   https://github.com/doronz88/DeveloperDiskImage into `%LOCALAPPDATA%\squircast\ddi`.
 - Which image iOS 27 takes (the Cryptex one, through `cryptexd`) follows notes in

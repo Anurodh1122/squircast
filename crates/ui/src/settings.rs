@@ -7,21 +7,31 @@ pub const DIM: usize = 0;
 pub const LOCK_ON_EXIT: usize = 1;
 pub const ON_TOP: usize = 2;
 pub const SILENT: usize = 3;
-pub const OPTIONS: [&str; 4] =
-    ["Dim iPhone while mirroring", "Lock iPhone when closing", "Always on top", "Silence iPhone while mirroring"];
-const KEYS: [&str; 4] = ["dim", "lock_on_exit", "on_top", "silent"];
+/// `WDA_EXCLUDEFROMCAPTURE`: Windows gives no guarantee, so the line says "hide", not "protect".
+pub const HIDE_FROM_CAPTURE: usize = 4;
+/// A key combination taken from every other program, so it is off until chosen.
+pub const GLOBAL_HOTKEY: usize = 5;
+pub const OPTIONS: [&str; 6] = [
+    "Dim iPhone while mirroring",
+    "Lock iPhone when closing",
+    "Always on top",
+    "Silence iPhone while mirroring",
+    "Hide from screen sharing",
+    "Global shortcut to show or hide (Ctrl+Alt+Shift+H)",
+];
+const KEYS: [&str; OPTIONS.len()] = ["dim", "lock_on_exit", "on_top", "silent", "hide_from_capture", "global_hotkey"];
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
     /// Screen position of the phone's centre.
     pub center: Option<(i32, i32)>,
     pub zoom: i32,
-    pub options: [bool; 4],
+    pub options: [bool; OPTIONS.len()],
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { center: None, zoom: 0, options: [false, false, false, true] }
+        Settings { center: None, zoom: 0, options: [false, false, false, true, false, false] }
     }
 }
 
@@ -80,13 +90,13 @@ mod tests {
 
     #[test]
     fn only_silence_is_on_by_default_and_old_lines_are_ignored() {
-        assert_eq!(Settings::parse("zoom=1").options, [false, false, false, true]);
-        assert_eq!(Settings::parse("notifications=1\nlock_on_exit=1").options, [false, true, false, true]);
+        assert_eq!(Settings::parse("zoom=1").options, [false, false, false, true, false, false]);
+        assert_eq!(Settings::parse("notifications=1\nlock_on_exit=1").options, [false, true, false, true, false, false]);
     }
 
     #[test]
     fn settings_round_trip_and_survive_damage() {
-        let s = Settings { center: Some((-900, 512)), zoom: -3, options: [true, false, true, false] };
+        let s = Settings { center: Some((-900, 512)), zoom: -3, options: [true, false, true, false, true, true] };
         assert_eq!(Settings::parse(&s.format()), s);
         assert_eq!(Settings::parse(""), Settings::default());
         assert_eq!(Settings::parse("x=5\nzoom=abc\nnonsense"), Settings::default());

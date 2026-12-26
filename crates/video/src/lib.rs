@@ -151,6 +151,26 @@ const ASK_AGAIN: u32 = 30;
 /// Access units accepted without any picture before the decoder counts as stuck.
 const STUCK: u32 = 16;
 
+/// Media Foundation, started. Shut down on drop, which must come after every object made with it.
+struct Started;
+
+impl Started {
+    fn new() -> anyhow::Result<Self> {
+        unsafe { MFStartup(MF_VERSION, MFSTARTUP_LITE) }.context("MFStartup")?;
+        Ok(Self)
+    }
+}
+
+impl Drop for Started {
+    fn drop(&mut self) {
+        #[cfg(test)]
+        tests::at_shutdown();
+        unsafe {
+            let _ = MFShutdown();
+        }
+    }
+}
+
 pub struct Decoder {
     mft: IMFTransform,
     device: ID3D11Device,
@@ -162,6 +182,8 @@ pub struct Decoder {
     need_key: bool,
     skipped: u32,
     silent: u32,
+    // Fields are dropped in order: this stays last, so the decoder and manager are released first.
+    _started: Started,
 }
 
 impl Decoder {
@@ -169,15 +191,14 @@ impl Decoder {
         unsafe {
             // Fails harmlessly if the thread already has another apartment.
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            MFStartup(MF_VERSION, MFSTARTUP_LITE).context("MFStartup")?;
         }
-        // From here on every early return must undo MFStartup.
-        Self::open(device, codec).inspect_err(|_| unsafe {
-            let _ = MFShutdown();
-        })
+        let mut decoder = Self::open(device, codec, Started::new()?)?;
+        decoder.begin()?;
+        Ok(decoder)
     }
 
-    fn open(device: &ID3D11Device, codec: Codec) -> anyhow::Result<Self> {
+    /// An early return drops the locals before `started`, so Media Foundation ends last there too.
+    fn open(device: &ID3D11Device, codec: Codec, started: Started) -> anyhow::Result<Self> {
         unsafe {
             protect(device)?;
             // Without this the MFT would silently decode in software and upload.
@@ -225,7 +246,7 @@ impl Decoder {
                 out.SetUINT32(&MF_SA_MINIMUM_OUTPUT_SAMPLE_COUNT_PROGRESSIVE, 4)?;
             }
 
-            let mut decoder = Decoder {
+            Ok(Decoder {
                 mft,
                 device: device.clone(),
                 _manager: manager,
@@ -235,16 +256,18 @@ impl Decoder {
                 need_key: true,
                 skipped: 0,
                 silent: 0,
-            };
-            decoder.set_output_type()?;
-            decoder
-                .mft
-                .ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
-            decoder
-                .mft
-                .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
-            Ok(decoder)
+                _started: started,
+            })
         }
+    }
+
+    fn begin(&mut self) -> anyhow::Result<()> {
+        self.set_output_type()?;
+        unsafe {
+            self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
+            self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+        }
+        Ok(())
     }
 
     /// Feed one Annex B HEVC access unit; returns the newest picture, if one came out.
@@ -403,7 +426,6 @@ impl Drop for Decoder {
         unsafe {
             let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
             let _ = self.mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
-            let _ = MFShutdown();
         }
     }
 }
@@ -456,6 +478,40 @@ fn is_key_frame(data: &[u8], codec: Codec) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        static WATCHED: RefCell<Option<IMFDXGIDeviceManager>> = const { RefCell::new(None) };
+        static HELD: Cell<Option<u32>> = const { Cell::new(None) };
+    }
+
+    /// Counts who still holds the watched manager, besides the test, when Media Foundation ends.
+    pub(super) fn at_shutdown() {
+        WATCHED.with_borrow(|m| {
+            if let Some(m) = m {
+                let raw = m.as_raw();
+                // SAFETY: `m` is alive; AddRef and Release are paired.
+                let left = unsafe {
+                    let table = *raw.cast::<*const windows_core::IUnknown_Vtbl>();
+                    ((*table).AddRef)(raw);
+                    ((*table).Release)(raw)
+                };
+                HELD.set(Some(left - 1));
+            }
+        });
+    }
+
+    #[test]
+    fn media_foundation_is_shut_down_after_the_decoder_is_released() {
+        let (device, _context) = create_device(None).unwrap();
+        let decoder = Decoder::new(&device, Codec::Hevc).unwrap();
+        WATCHED.set(Some(decoder._manager.clone()));
+        drop(decoder);
+        WATCHED.set(None);
+        assert_eq!(HELD.get(), Some(0), "nothing holds the device manager at shutdown");
+    }
+
     #[test]
     fn another_graphics_card_is_taken_only_if_the_first_cannot_decode() {
         let pick = |cards: &[u8]| super::choose(cards.iter().copied(), |&c| c >= 10);

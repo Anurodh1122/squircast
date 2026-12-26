@@ -7,6 +7,8 @@ mod ddi;
 mod device;
 mod files;
 mod hevc;
+#[cfg(test)]
+mod identity;
 mod inbox;
 mod marks;
 mod offer;

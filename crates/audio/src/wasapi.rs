@@ -3,6 +3,7 @@
 use crate::jitter::Jitter;
 use std::time::{Duration, Instant};
 use windows::Win32::Media::Audio::*;
+use windows::core::{Error, HRESULT};
 use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree};
 
 /// How often to retry a failed device and to look for a new default device.
@@ -30,6 +31,8 @@ pub struct Output {
     stream: Option<Stream>,
     devices: Option<IMMDeviceEnumerator>,
     checked: Option<Instant>,
+    /// The device that could not be opened and why, so that each reason is logged once.
+    refused: Option<(String, HRESULT)>,
 }
 
 impl Output {
@@ -39,7 +42,7 @@ impl Output {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()
         };
-        Self { stream: None, devices, checked: None }
+        Self { stream: None, devices, checked: None, refused: None }
     }
 
     /// Move what the jitter buffer has ready into the device, opening or reopening it as needed.
@@ -72,11 +75,28 @@ impl Output {
             Ok((id, device)) => {
                 if self.stream.as_ref().is_none_or(|s| s.device != id) {
                     self.stream = None;
-                    self.stream = unsafe { open(&device, id) }.ok();
+                    match unsafe { open(&device, id.clone()) } {
+                        Ok(stream) => (self.stream, self.refused) = (Some(stream), None),
+                        Err(e) => {
+                            if let Some(line) = self.refusal(id, &e) {
+                                eprintln!("{line}");
+                            }
+                        }
+                    }
                 }
             }
             Err(_) => self.stream = None,
         }
+    }
+
+    /// What to log about a device that could not be opened; `None` while it keeps failing the same way.
+    fn refusal(&mut self, id: String, e: &Error) -> Option<String> {
+        let now = Some((id, e.code()));
+        if self.refused == now {
+            return None;
+        }
+        self.refused = now;
+        Some(format!("audio: sound device not opened, trying again: {e}"))
     }
 }
 
@@ -134,6 +154,17 @@ unsafe fn write(s: &Stream, jitter: &mut Jitter, muted: bool) -> windows::core::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_device_that_cannot_be_opened_is_logged_once_per_reason() {
+        let mut output = Output { stream: None, devices: None, checked: None, refused: None };
+        let held = Error::from(AUDCLNT_E_DEVICE_IN_USE);
+        let line = output.refusal("a".into(), &held).expect("the first failure is logged");
+        assert!(line.to_uppercase().contains("8889000A"), "names the error: {line}");
+        assert_eq!(output.refusal("a".into(), &held), None, "a retry that fails the same way is not");
+        assert!(output.refusal("a".into(), &AUDCLNT_E_SERVICE_NOT_RUNNING.into()).is_some(), "another reason");
+        assert!(output.refusal("b".into(), &AUDCLNT_E_SERVICE_NOT_RUNNING.into()).is_some(), "another device");
+    }
 
     /// Opens the real device and plays 100 ms of digital silence. Skips quietly without one.
     #[test]

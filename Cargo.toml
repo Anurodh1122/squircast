@@ -1,6 +1,13 @@
 [workspace]
 resolver = "3"
 members = ["crates/core", "crates/link", "crates/video", "crates/audio", "crates/ui", "crates/app"]
+exclude = ["third_party"]
+
+# Security: the published crate accepts any TLS certificate, so another device on the network could
+# pose as the iPhone. third_party/idevice/SQUIRCAST.md lists the changes. The version must stay the
+# one crates/link asks for, or cargo ignores this with only a warning.
+[patch.crates-io]
+idevice = { path = "third_party/idevice" }
 
 [workspace.package]
 version = "0.1.1"
@@ -19,3 +26,9 @@ mirror-ui = { path = "crates/ui" }
 [profile.release]
 lto = "thin"
 strip = true
+
+# For samply: release speed, but with symbols so a flamegraph has names.
+[profile.profiling]
+inherits = "release"
+strip = false
+debug = true

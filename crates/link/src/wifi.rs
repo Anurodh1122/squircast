@@ -3,7 +3,7 @@
 //! seen to leave out a phone that was announcing itself (2026-12-22).
 
 use idevice::{
-    IdeviceService, lockdown::LockdownClient, pairing_file::PairingFile, provider::TcpProvider,
+    IdeviceError, IdeviceService, lockdown::LockdownClient, pairing_file::PairingFile, provider::TcpProvider,
 };
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
@@ -95,22 +95,32 @@ async fn verified(ip: IpAddr, pairing_file: &PairingFile) -> Answer<TcpProvider>
     let check = async {
         let mut ld = LockdownClient::connect(&provider).await.map_err(|e| e.to_string())?;
         reached.set(true);
-        ld.start_session(pairing_file).await.map_err(|e| e.to_string())?;
+        // The reason, for one that is not the paired phone: the error itself says only "io failed".
+        ld.start_session(pairing_file).await.map_err(|e| match e {
+            IdeviceError::Socket(io) => io.to_string(),
+            e => e.to_string(),
+        })?;
         let kind = ld.get_value(Some("ProductType"), None).await.map_err(|e| e.to_string())?;
         kind.as_string().filter(|k| k.starts_with("iPhone")).map(|_| ()).ok_or_else(|| "not an iPhone".to_string())
     };
     match tokio::time::timeout(Duration::from_secs(4), check).await {
         Ok(Ok(())) => {}
         Ok(Err(why)) => {
-            eprintln!("link: {ip} refused: {why}");
+            // Never the address itself: logs are shared.
+            eprintln!("link: a network address refused: {why}");
             return no();
         }
         Err(_) => {
-            eprintln!("link: {ip} did not answer");
+            eprintln!("link: a network address did not answer");
             return no();
         }
     }
     Answer::Yes(provider)
+}
+
+#[cfg(test)]
+pub async fn accepts(ip: IpAddr, pairing_file: &PairingFile) -> bool {
+    matches!(verified(ip, pairing_file).await, Answer::Yes(_))
 }
 
 /// Every pairing this computer has, the last used phone first.
@@ -140,6 +150,27 @@ fn set_address() -> Option<String> {
 /// Needs one earlier "Trust This Computer" over the cable.
 pub async fn find() -> Option<(TcpProvider, String)> {
     let pairings = pairings();
+    either(at_known_address(&pairings), announced(&pairings)).await
+}
+
+/// How long the known addresses are asked alone. A phone that is still there answers sooner.
+const HEAD_START: Duration = Duration::from_millis(500);
+
+/// What `first` or `second` finds, whichever is sooner. `second` starts late, or once `first` has
+/// found nothing: an old address that is silent must not hold up the search for the new one.
+async fn either<T>(first: impl Future<Output = Option<T>>, second: impl Future<Output = Option<T>>) -> Option<T> {
+    let (mut first, mut second) = (std::pin::pin!(first), std::pin::pin!(second));
+    if let Ok(found) = tokio::time::timeout(HEAD_START, &mut first).await {
+        return if found.is_some() { found } else { second.await };
+    }
+    tokio::select! {
+        biased;
+        found = &mut first => if found.is_some() { found } else { second.await },
+        found = &mut second => if found.is_some() { found } else { first.await },
+    }
+}
+
+async fn at_known_address(pairings: &[(String, PairingFile)]) -> Option<(TcpProvider, String)> {
     let mut addresses = Vec::new();
     if let Some(host) = set_address()
         && let Ok(Ok(found)) = tokio::time::timeout(Duration::from_secs(3), tokio::net::lookup_host((host.as_str(), 62078u16))).await
@@ -150,23 +181,34 @@ pub async fn find() -> Option<(TcpProvider, String)> {
     if let Some(last) = known().and_then(|k| k.ip).filter(|ip| !addresses.contains(ip)) {
         addresses.push(last);
     }
-    if let Some((p, n)) = first_match(&addresses, pairings.len(), async |ip, n| verified(ip, &pairings[n].1).await).await {
-        let udid = &pairings[n].0;
-        // Only a searched address is remembered: a set one is kept in its own file.
-        remember(udid, None);
-        eprintln!("link: network phone at {}", p.addr);
-        return Some((p, udid.clone()));
-    }
+    let (p, n) = first_match(&addresses, pairings.len(), async |ip, n| verified(ip, &pairings[n].1).await).await?;
+    let udid = &pairings[n].0;
+    // Only a searched address is remembered: a set one is kept in its own file.
+    remember(udid, None);
+    eprintln!("link: network phone found at its set or last address");
+    Some((p, udid.clone()))
+}
+
+async fn announced(pairings: &[(String, PairingFile)]) -> Option<(TcpProvider, String)> {
     let macs: Vec<&str> = pairings.iter().map(|(_, p)| p.wifi_mac_address.as_str()).collect();
     for (n, ip) in browse(&macs, Duration::from_secs(3)).await {
         let (udid, pairing) = &pairings[n];
         if let Answer::Yes(p) = verified(ip.into(), pairing).await {
             remember(udid, Some(ip.into()));
-            eprintln!("link: network phone at {ip}");
+            eprintln!("link: network phone found by its announcement");
             return Some((p, udid.clone()));
         }
     }
     None
+}
+
+/// Stops the search's thread and sockets, also when the search is dropped half-way (a cable won).
+struct Daemon(mdns_sd::ServiceDaemon);
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.0.shutdown();
+    }
 }
 
 /// Addresses announced by the phones with these Wi-Fi MACs (and which one), in their order. Waits
@@ -175,9 +217,9 @@ async fn browse(macs: &[&str], wait: Duration) -> Vec<(usize, Ipv4Addr)> {
     if macs.is_empty() {
         return Vec::new();
     }
-    let Ok(daemon) = mdns_sd::ServiceDaemon::new() else { return Vec::new() };
+    let Ok(daemon) = mdns_sd::ServiceDaemon::new().map(Daemon) else { return Vec::new() };
     let mut found = Vec::new();
-    if let Ok(events) = daemon.browse(BROWSE) {
+    if let Ok(events) = daemon.0.browse(BROWSE) {
         let _ = tokio::time::timeout(wait, async {
             while let Ok(event) = events.recv_async().await {
                 if let mdns_sd::ServiceEvent::ServiceResolved(s) = event
@@ -192,7 +234,6 @@ async fn browse(macs: &[&str], wait: Duration) -> Vec<(usize, Ipv4Addr)> {
         })
         .await;
     }
-    let _ = daemon.shutdown();
     found.sort();
     found.dedup();
     found
@@ -226,6 +267,37 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         assert_eq!(rt.block_on(first_match(&[gone, phone], 3, check)), Some(("phone", 2)));
         assert_eq!(asked.into_inner(), [(gone, 0), (phone, 0), (phone, 1), (phone, 2)]);
+    }
+
+    #[test]
+    fn a_silent_old_address_does_not_hold_up_the_announcement() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let after = |ms: u64, found: Option<&'static str>| async move {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            found
+        };
+        let run = |a, b| {
+            let start = std::time::Instant::now();
+            (rt.block_on(either(a, b)), start.elapsed())
+        };
+        let (found, took) = run(after(4000, None), after(200, Some("announced")));
+        assert_eq!(found, Some("announced"));
+        assert!(took < Duration::from_millis(1500), "waited {took:?} for the old address");
+        assert_eq!(run(after(50, Some("known")), after(0, Some("announced"))).0, Some("known"), "the known address goes first");
+        assert_eq!(run(after(700, Some("known")), after(10, None)).0, Some("known"), "a slow one still counts");
+        let (found, took) = run(after(0, None), after(10, Some("announced")));
+        assert_eq!(found, Some("announced"));
+        assert!(took < Duration::from_millis(400), "nothing there: no head start to wait for");
+        assert_eq!(run(after(600, None), after(10, None)).0, None);
+    }
+
+    #[test]
+    fn the_log_never_holds_an_address() {
+        let logged: Vec<&str> = include_str!("wifi.rs").lines().map(str::trim).filter(|l| l.starts_with("eprintln!")).collect();
+        assert!(!logged.is_empty());
+        for line in logged {
+            assert!(!["{ip", "ip)", "addr)", "addr:", "{p", "{host", "{last"].iter().any(|a| line.contains(a)), "{line}");
+        }
     }
 
     #[test]

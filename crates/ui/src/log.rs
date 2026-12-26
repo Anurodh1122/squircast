@@ -3,7 +3,8 @@
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::windows::io::IntoRawHandle;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, SetStdHandle};
@@ -13,6 +14,18 @@ use windows::core::w;
 
 /// An app left in the tray for weeks must not fill the disk.
 const LARGEST: u64 = 2 << 20;
+
+static CURRENT: OnceLock<PathBuf> = OnceLock::new();
+
+/// The log of this run; none if the messages go to a console.
+pub fn current() -> Option<&'static Path> {
+    CURRENT.get().map(PathBuf::as_path)
+}
+
+pub fn now() -> String {
+    let t = unsafe { GetLocalTime() };
+    format!("{}-{:02}-{:02} {:02}:{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute)
+}
 
 fn open(folder: &Path) -> std::io::Result<File> {
     std::fs::create_dir_all(folder)?;
@@ -79,8 +92,8 @@ pub fn log_to_file(version: &str) {
         }
         let Some(folder) = std::env::var_os("LOCALAPPDATA").map(|f| Path::new(&f).join("squircast")) else { return };
         let Ok(mut file) = open(&folder) else { return };
-        let t = GetLocalTime();
-        let _ = writeln!(file, "squircast {version}, {}-{:02}-{:02} {:02}:{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute);
+        let _ = writeln!(file, "squircast {version}, {}", now());
+        let _ = CURRENT.set(folder.join("log"));
         // Open until the process ends.
         let _ = SetStdHandle(STD_ERROR_HANDLE, HANDLE(file.into_raw_handle()));
         eprintln!("Windows build {}", windows_build().unwrap_or_default());

@@ -11,6 +11,8 @@ pub struct Mark {
     file: Option<PathBuf>,
     on: Cell<bool>,
     value: Cell<Option<f64>>,
+    /// Where an undoing that was cut short had got to. Not kept in the file.
+    partway: Cell<Option<f64>>,
 }
 
 impl Mark {
@@ -20,7 +22,7 @@ impl Mark {
         let file = folder.filter(|_| safe).map(|f| f.join(format!("{what}-{udid}")));
         let on = Cell::new(file.as_ref().is_some_and(|f| f.exists()));
         let value = file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()?.parse().ok());
-        Self { file, on, value: Cell::new(value) }
+        Self { file, on, value: Cell::new(value), partway: Cell::new(None) }
     }
 
     /// How it was before the change, if that was known.
@@ -28,8 +30,17 @@ impl Mark {
         self.value.get()
     }
 
+    pub fn partway(&self) -> Option<f64> {
+        self.partway.get()
+    }
+
+    pub fn undone_to(&self, value: f64) {
+        self.partway.set(Some(value));
+    }
+
     /// Marks the change and remembers how it was before. While it is on, the first answer stays.
     pub fn set_from(&self, before: Option<f64>) -> std::io::Result<()> {
+        self.partway.set(None);
         if self.on.get() {
             return Ok(());
         }
@@ -52,6 +63,7 @@ impl Mark {
         }
         if !on {
             self.value.set(None);
+            self.partway.set(None);
         }
         let file = self.file.as_ref().ok_or(std::io::ErrorKind::NotFound)?;
         if on {

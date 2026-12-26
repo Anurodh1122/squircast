@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- Security: over Wi-Fi another device on the same network could pose as the iPhone and receive what is typed and pasted. The iPhone now has to prove that it is the one paired with this PC, on Wi-Fi and on the cable.
+- Small packets such as touches are sent to the iPhone at once (`TCP_NODELAY`). The effect on the delay has not been measured.
+- The iPhone is told every 50 ms which pictures arrived, as Apple's own tool does. This may prevent smearing in fast motion; not yet checked on a phone.
+- Plugging the cable in while on Wi-Fi changes to the cable, and pulling it changes to Wi-Fi, without waiting for 6 seconds of silence first. The last picture stays for up to 3 seconds meanwhile. Not yet tried on a phone.
+- Ctrl+R turns the picture 90 degrees at a time, for a letterboxed video or app. This only changes what is shown; it does not tell the phone to rotate.
+- A "Hide from screen sharing" option (off by default) keeps the window out of Teams, Zoom and recordings. Windows gives no guarantee here, so it is offered as "hide", not "protect".
+- A "Global shortcut to show or hide" option (off by default): Ctrl+Alt+Shift+H shows the window, or hides it in the tray, from any program. Hiding turns SquirCast off, as closing does, so showing it connects again.
+- After a crash a small report (version, time, what happened, the last log lines) is kept on this PC, and the next start asks once whether to open it. Nothing is sent anywhere and there is no telemetry; quoted text and addresses are taken out.
+- Locking the PC (Win+L) ends the phone session, as sleep and shutdown do, so a locked PC does not keep streaming, playing sound or syncing the clipboard. Unlocking connects again, unless SquirCast was turned off. Not yet tried on a phone.
+- When the PC goes to sleep right after SquirCast was turned off, the iPhone is still locked in time if that option is on, and Mute is not pressed into a connection that is going away. Not yet tried on a phone.
+
 ## 0.1.1
 
 - When dimming ends, the brightness goes back to about where it was, not to half.

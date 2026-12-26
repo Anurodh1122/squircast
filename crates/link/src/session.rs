@@ -13,8 +13,8 @@ use idevice::{
         ButtonState, CallInfoBlob, CoreDeviceServiceClient, DisplayServiceClient, GENERAL_PASTEBOARD,
         IndigoHidClient, OrientationServiceClient, PasteboardServiceClient, ReportBlock, RotationDirection, RtpPacket,
         TOUCHSCREEN_STATE_CONTACT, TOUCHSCREEN_STATE_RELEASE, TouchscreenContact, UTI_PNG, UniversalHidServiceClient,
-        build_frame_ack, build_keyframe_request, build_liveness, build_screen_audio_offer, build_screen_video_offer,
-        build_start_audio_parameters, build_start_video_parameters, is_rtcp,
+        build_frame_ack, build_keyframe_request, build_liveness, build_rctl, build_screen_audio_offer,
+        build_screen_video_offer, build_start_audio_parameters, build_start_video_parameters, is_rtcp,
     },
     core_device_proxy::CoreDeviceProxy,
     lockdown::LockdownClient,
@@ -23,8 +23,8 @@ use idevice::{
     tcp::handle::AdapterHandle,
 };
 use mirror_core::{Button, Input, LinkEvent, LinkState, Need, Phase};
-use std::cell::Cell;
-use std::collections::VecDeque;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
@@ -93,7 +93,7 @@ impl Drop for Tasks {
 }
 
 /// A device call that never answers must not stall the reconnect loop.
-async fn within<T, E>(secs: u64, call: impl std::future::Future<Output = Result<T, E>>) -> Result<T, Problem>
+pub async fn within<T, E>(secs: u64, call: impl std::future::Future<Output = Result<T, E>>) -> Result<T, Problem>
 where
     Problem: From<E>,
 {
@@ -104,10 +104,64 @@ where
 }
 
 /// How a session ended without a failure.
-#[derive(Debug, PartialEq, Eq)]
 enum End {
     /// The app ends, is turned off, or the PC goes to sleep.
     Closed,
+    /// The phone is to be reached another way, at once: over this cable, or (`None`) its cable was
+    /// pulled and it has to be found again.
+    Moved(Option<device::Phone>),
+}
+
+/// How far a connection has come, for what may cut it off.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Reaching,
+    /// Putting the disk image on the phone. A download would go on by itself and meet the next one.
+    Preparing,
+    /// The phone may hold a stream that has to be stopped.
+    Starting,
+}
+
+/// Whether a connection still being made is given up because the phone can be reached another way.
+fn give_up(stage: Stage, pulled: bool) -> bool {
+    match stage {
+        Stage::Reaching => true,
+        Stage::Preparing => false,
+        // Plugged in: the stream is about to run, and the session moves from there.
+        Stage::Starting => pulled,
+    }
+}
+
+/// How long the last picture stays while the phone changes between cable and Wi-Fi.
+const KEEP_PICTURE: Duration = Duration::from_secs(3);
+
+/// The window clears its picture at every state but "Streaming". While the phone changes between
+/// cable and Wi-Fi no other is sent, up to the time in here.
+#[derive(Default)]
+struct Kept(Cell<Option<Instant>>);
+
+impl Kept {
+    fn on(&self) -> bool {
+        self.0.get().is_some()
+    }
+
+    /// Taking too long: says how it stands instead.
+    fn check(&self, now: Instant, found: bool, events: &Events) {
+        if self.0.get().is_some_and(|until| now >= until) {
+            self.0.set(None);
+            state(events, if found { LinkState::Connecting } else { LinkState::Searching });
+        }
+    }
+}
+
+/// What a session starts from.
+#[derive(Default)]
+struct Start {
+    /// A retry keeps the failure text on screen instead of flashing "Connecting".
+    quiet: bool,
+    /// Found already.
+    phone: Option<device::Phone>,
+    kept: Kept,
 }
 
 /// Settings from the app. They arrive at any time and hold across reconnects.
@@ -120,9 +174,19 @@ struct Prefs {
     h264: bool,
     /// What we changed on the connected phone.
     marks: Marks,
+    /// How each phone (by UDID) was last turned, so that a reconnect does not turn the window.
+    rotations: HashMap<String, Rc<Cell<u16>>>,
 }
 
 impl Prefs {
+    /// The rotation a new session with this phone starts from, told to the app. The session keeps it
+    /// up to date for the next one.
+    fn start_rotation(&mut self, udid: &str, events: &Events) -> Rc<Cell<u16>> {
+        let rotation = self.rotations.entry(udid.into()).or_default().clone();
+        let _ = events.send(LinkEvent::Rotation(rotation.get()));
+        rotation
+    }
+
     /// Takes a setting; false for any other input.
     fn note(&mut self, input: &Input) -> bool {
         match *input {
@@ -143,8 +207,10 @@ pub async fn run(events: Events, mut input: Inbox, parked: Sender<()>, h264: boo
     let mut shown = LinkState::Searching;
     state(&events, shown.clone());
     let mut prefs = Prefs { h264, ..Prefs::default() };
+    let mut handover: Option<Start> = None;
     loop {
         if input.paused() {
+            handover = None;
             shown = LinkState::Searching;
             failures = 0;
             state(&events, shown.clone());
@@ -159,11 +225,22 @@ pub async fn run(events: Events, mut input: Inbox, parked: Sender<()>, h264: boo
             return;
         }
         let attempt = Instant::now();
-        let (mut replaced, mut streamed) = (false, false);
-        // A retry keeps the failure text on screen instead of flashing "Connecting".
-        let quiet = matches!(shown, LinkState::Failed(_));
-        let problem = match caught(session(&events, &mut input, &mut prefs, started, quiet, &mut replaced, &mut streamed)).await {
+        // After a handover the window still shows what the last session said.
+        let (mut replaced, mut streamed) = (handover.is_some(), false);
+        let start = handover.take().unwrap_or_else(|| Start { quiet: matches!(shown, LinkState::Failed(_)), ..Start::default() });
+        let problem = match caught(session(&events, &mut input, &mut prefs, started, start, &mut replaced, &mut streamed)).await {
             Ok(End::Closed) => continue,
+            Ok(End::Moved(phone)) => {
+                eprintln!("link: {}", if phone.is_some() { "plugged in, changing to the cable" } else { "cable pulled, looking for the phone on Wi-Fi" });
+                let until = streamed.then(|| Instant::now() + KEEP_PICTURE);
+                if streamed {
+                    let text = if phone.is_some() { "Changing to the cable" } else { "Cable unplugged. Changing to Wi-Fi" };
+                    let _ = events.send(LinkEvent::Notice(text.into()));
+                }
+                handover = Some(Start { quiet: false, phone, kept: Kept(Cell::new(until)) });
+                failures = 0;
+                continue;
+            }
             Err(p) => p,
         };
         if streamed && attempt.elapsed() > Duration::from_secs(30) {
@@ -189,17 +266,24 @@ pub async fn run(events: Events, mut input: Inbox, parked: Sender<()>, h264: boo
             state(&events, now.clone());
             shown = now;
         }
-        let wait = tokio::time::sleep(pause);
-        tokio::pin!(wait);
-        loop {
-            tokio::select! {
-                _ = &mut wait => break,
-                // Input for a phone that is gone is thrown away, not replayed later.
-                i = input.recv() => match i {
-                    None => break,
-                    Some(i) => { prefs.note(&i); }
-                },
-            }
+        if rest(pause, device::cable_changed(), &mut input, &mut prefs).await {
+            failures = 0;
+        }
+    }
+}
+
+/// The pause between two attempts. True: cut short because something changed at the cable.
+async fn rest(pause: Duration, changed: impl Future<Output = ()>, input: &mut Inbox, prefs: &mut Prefs) -> bool {
+    let (mut wait, mut changed) = (std::pin::pin!(tokio::time::sleep(pause)), std::pin::pin!(changed));
+    loop {
+        tokio::select! {
+            _ = &mut wait => return false,
+            _ = &mut changed => return true,
+            // Input for a phone that is gone is thrown away, not replayed later.
+            i = input.recv() => match i {
+                None => return false,
+                Some(i) => { prefs.note(&i); }
+            },
         }
     }
 }
@@ -264,12 +348,35 @@ fn major(version: &str) -> u32 {
     version.split('.').next().and_then(|x| x.parse().ok()).unwrap_or(0)
 }
 
-async fn connect(events: &Events, phone: &device::Phone, starting: &Cell<bool>, h264: bool) -> Result<Live, Problem> {
-    within(60, async { Ok::<_, Problem>(device::ensure_paired(phone).await) }).await??;
+/// The phone asks "Trust This Computer?": says so in the window until it is answered.
+fn ask_for_trust(events: &Events) {
+    let _ = events.send(LinkEvent::Need(Need::Trust));
+    state(events, LinkState::Failed(device::friendly(&IdeviceError::PairingDialogResponsePending)));
+}
+
+/// `replaced`: a new state was sent.
+async fn pair(events: &Events, phone: &device::Phone, replaced: &mut bool) -> Result<(), Problem> {
+    let mut asked = false;
+    device::pair(phone, || {
+        (asked, *replaced) = (true, true);
+        ask_for_trust(events);
+    })
+    .await?;
+    if asked {
+        state(events, LinkState::Connecting);
+    }
+    Ok(())
+}
+
+async fn connect(events: &Events, phone: &device::Phone, wifi: bool, stage: &Cell<Stage>, h264: bool, replaced: &mut bool) -> Result<Live, Problem> {
     let provider = &*phone.provider;
-    let pairing = within(10, provider.get_pairing_file()).await?;
-    let mut ld = within(10, LockdownClient::connect(provider)).await?;
-    within(10, ld.start_session(&pairing)).await?;
+    let open = async || {
+        let pairing = device::record(within(10, async { Ok::<_, Problem>(provider.get_pairing_file().await) }).await?)?;
+        let mut ld = within(10, LockdownClient::connect(provider)).await?;
+        within(10, async { Ok::<_, Problem>(ld.start_session(&pairing).await) }).await??;
+        Ok(ld)
+    };
+    let (mut ld, paired) = device::trusted(wifi, open, async || pair(events, phone, replaced).await).await?;
     let version = within(10, ld.get_value(Some("ProductVersion"), None)).await?;
     let version = version.as_string().unwrap_or_default().to_string();
     // For reports from other PCs: the model and system, never the name.
@@ -279,10 +386,13 @@ async fn connect(events: &Events, phone: &device::Phone, starting: &Cell<bool>, 
         && let Some(name) = name.as_string().map(String::from) {
         let _ = events.send(LinkEvent::DeviceName(name));
     }
-    drop(ld);
     if major(&version) < 27 {
         return Err(Problem::Blocked(Need::Ios, format!("Mirroring needs iOS 27 or newer. This iPhone has iOS {version}.")));
     }
+    // Last on this connection: a late answer would be taken for that of the next question.
+    let set = ld.set_value("EnableWifiConnections", true.into(), Some("com.apple.mobile.wireless_lockdown"));
+    device::allow_wifi(wifi, paired, &device::wifi_allowed(&phone.udid), set).await;
+    drop(ld);
 
     let open = || within(30, async { Ok::<_, Problem>(tunnel(provider).await) });
     let opened = open().await.and_then(|r| r);
@@ -296,11 +406,13 @@ async fn connect(events: &Events, phone: &device::Phone, starting: &Cell<bool>, 
     if !hs.services.contains_key(SCREEN_SERVICE) {
         // The first time this downloads the image, so it may take long.
         let first = || { let _ = events.send(LinkEvent::Notice("Preparing your iPhone (first time only)".into())); };
+        stage.set(Stage::Preparing);
         within(900, ddi::ensure(&mut adapter, &mut hs, first)).await.map_err(|p| match p {
             Problem::Failed(why) => Problem::Blocked(Need::Image, why),
             other => other,
         })?;
         // A fresh handshake lists the services the image added.
+        stage.set(Stage::Reaching);
         (adapter, hs) = open().await??;
     }
     let mut display = within(15, DisplayServiceClient::connect_rsd(&mut adapter, &mut hs)).await?;
@@ -323,7 +435,7 @@ async fn connect(events: &Events, phone: &device::Phone, starting: &Cell<bool>, 
     let call_id = || uuid::Uuid::new_v4().hyphenated().to_string().to_uppercase();
     let session_id = uuid::Uuid::new_v4();
     // From here the phone may hold a stream that has to be stopped.
-    starting.set(true);
+    stage.set(Stage::Starting);
     // The sound stream goes first: it sets up the screen-sharing session the video joins.
     let offer = build_screen_audio_offer(&call_id(), &call_info)?;
     let params = build_start_audio_parameters(&host, audio.local_port(), &peer, 50000, offer, CLIENT_FEATURES, session_id);
@@ -391,6 +503,32 @@ impl SeqCounter {
     }
 }
 
+/// How often Apple's Device Hub tells the phone's encoder what has arrived.
+const FEEDBACK_EVERY: Duration = Duration::from_millis(50);
+
+/// What the `RCTL` packet reports about the video. The encoder picks its reference pictures by it;
+/// without it, fast motion is said to smear the picture while decoding reports no error.
+struct Feedback {
+    /// Only differences of this clock matter.
+    opened: tokio::time::Instant,
+    /// The first sequence number: the highest one is told relative to it.
+    first_seq: Option<u32>,
+    /// Pictures received whole, the same ones that are acknowledged.
+    pictures: u16,
+}
+
+impl Feedback {
+    fn new() -> Self {
+        Self { opened: tokio::time::Instant::now(), first_seq: None, pictures: 0 }
+    }
+
+    /// Nothing to tell before the first packet. All three numbers wrap at 16 bits.
+    fn packet(&self, our_ssrc: u32, seq: &SeqCounter) -> Option<Vec<u8>> {
+        let packets = seq.0?.wrapping_sub(self.first_seq?);
+        Some(build_rctl(our_ssrc, self.opened.elapsed().as_millis() as u16, self.pictures, packets as u16))
+    }
+}
+
 /// The heartbeat task, stopped with its session.
 struct Beat(tokio::task::JoinHandle<()>);
 
@@ -406,19 +544,24 @@ async fn session(
     input: &mut Inbox,
     prefs: &mut Prefs,
     started: Instant,
-    quiet: bool,
+    start: Start,
     replaced: &mut bool,
     streamed: &mut bool,
 ) -> Result<End, Problem> {
-    let starting = Cell::new(false);
+    let Start { quiet, phone: known, kept } = start;
+    let stage = Cell::new(Stage::Reaching);
     let mut beat = None;
-    let mut found = None;
+    // The phone, and its cable if it is on one.
+    let found = RefCell::new(None);
     let mut wifi = false;
     let h264 = prefs.h264;
     let mut live = {
         let setup = async {
-            let mut provider = within(30, async { Ok::<_, Problem>(device::find().await) }).await??;
-            if !quiet {
+            let mut provider = match known {
+                Some(phone) => phone,
+                None => within(30, async { Ok::<_, Problem>(device::find().await) }).await??,
+            };
+            if !quiet && !kept.on() {
                 state(events, LinkState::Connecting);
                 *replaced = true;
             }
@@ -426,16 +569,34 @@ async fn session(
                 wifi = true;
                 beat = Some(Beat(tokio::task::spawn_local(device::heartbeat(other))));
             }
-            found = Some(provider.udid.clone());
-            connect(events, &provider, &starting, h264).await
+            found.replace(Some((provider.udid.clone(), provider.cable)));
+            let moved = async {
+                loop {
+                    let to = device::moved(&provider.udid, provider.cable).await;
+                    if give_up(stage.get(), to.is_none()) {
+                        break to;
+                    }
+                }
+            };
+            let connected = tokio::select! {
+                biased;
+                r = connect(events, &provider, wifi, &stage, h264, replaced) => r,
+                to = moved => return Ok(Err(End::Moved(to))),
+            };
+            match connected {
+                Err(_) if device::unplugged(provider.cable).await => Ok(Err(End::Moved(None))),
+                r => r.map(Ok),
+            }
         };
         tokio::pin!(setup);
-        loop {
+        let mut look = tokio::time::interval(Duration::from_millis(250));
+        let connected: Result<Live, End> = loop {
             tokio::select! {
                 r = &mut setup => break r?,
+                _ = look.tick() => kept.check(Instant::now(), found.borrow().is_some(), events),
                 i = input.recv() => match i {
                     None => {
-                        if !starting.get() {
+                        if stage.get() != Stage::Starting {
                             return Ok(End::Closed);
                         }
                         // Finish starting, so that the streams are stopped properly below.
@@ -447,19 +608,23 @@ async fn session(
                     Some(i) => { prefs.note(&i); }
                 },
             }
+        };
+        match connected {
+            Ok(live) => live,
+            Err(end) => return Ok(end),
         }
     };
 
-    if let Some(udid) = found {
+    let (udid, cable) = found.into_inner().unwrap_or_default();
+    if !udid.is_empty() {
         // Connected once: this is the phone to look for on Wi-Fi.
         crate::wifi::remember(&udid, None);
         prefs.marks.follow(&udid);
     }
     let _ = events.send(LinkEvent::Via { wifi, h264 });
-    let rotation = Rc::new(Cell::new(0u16));
+    let rotation = prefs.start_rotation(&udid, events);
     let dark = Rc::new(Cell::new(false));
     let lit = Rc::new(Cell::new(false));
-    let _ = events.send(LinkEvent::Rotation(0));
     let (input_tx, input_rx) = unbounded_channel();
     // Each side service has its own task, so none of them can hold up the picture.
     let mut tasks = Tasks::default();
@@ -487,31 +652,77 @@ async fn session(
         opened: Instant::now(),
     };
     controls.reopen().await;
+    let touched = dimmer.clone();
     tasks.0.push(tokio::task::spawn_local(follow_display(events.clone(), rotation, dark.clone(), lit, adapter.clone(), hs.clone())));
     tasks.0.push(tokio::task::spawn_local(quiet::keep_dim(dimmer, dark.clone(), adapter.clone(), hs.clone())));
-    if let Ok(watcher) = within(5, Pasteboard::connect_rsd(adapter, hs)).await {
-        let watch = clipboard::watch(watcher, adapter.clone(), hs.clone(), controls.pasted.clone(), events.clone());
-        tasks.0.push(tokio::task::spawn_local(watch));
-    }
+    tasks.0.push(tokio::task::spawn_local(clipboard::watch(adapter.clone(), hs.clone(), controls.pasted.clone(), events.clone())));
     let mut controls = tokio::task::spawn_local(controls.run(input_rx));
 
-    let result = receive(events, input, prefs, &input_tx, &live, &dark, started, replaced, streamed).await;
+    let moved = async {
+        let to = device::moved(&udid, cable).await;
+        if to.is_some() {
+            // The old connection still works: a drag is not cut off.
+            touched.gesture_over().await;
+        }
+        to
+    };
+    let streaming = receive(events, input, prefs, &input_tx, &live, &dark, started, &kept, replaced, streamed);
+    let mut result = while_input_works(unless_moved(streaming, moved), &mut controls).await;
+    if result.is_err() && device::unplugged(cable).await {
+        result = Ok(End::Moved(None));
+    }
     *replaced |= *streamed;
+    if let Ok(End::Moved(None)) = result {
+        // Nothing can reach the phone any more: no last input, no stop, no waiting for either.
+        controls.abort();
+        return result;
+    }
     // Let queued input reach the phone first, so no finger or key stays held down.
     // On a clean end the brightness is restored too, and on exit the phone locked if asked.
     leave.set(match result {
-        Ok(End::Closed) => Some(Leave { lock: prefs.lock, sleeping: input.asleep() }),
-        Err(_) => None,
+        Ok(End::Closed) => Some(leaving(prefs.lock, input.asleep(), Instant::now())),
+        // Brightness and sound stay as they are for the next session.
+        Ok(End::Moved(_)) | Err(_) => None,
     });
-    let busy = leave.get().is_some_and(|l| l.lock || prefs.marks.dimmed.get() || prefs.marks.muted.get() || prefs.dim);
+    let busy = leave.get().is_some_and(|(l, _)| l.lock || prefs.marks.dimmed.get() || prefs.marks.muted.get() || prefs.dim);
     drop(input_tx);
-    let wait = Duration::from_millis(if busy { 3500 } else { 500 });
-    if tokio::time::timeout(wait, &mut controls).await.is_err() {
-        controls.abort();
+    let wait = Duration::from_millis(if busy { LONGEST } else { 500 });
+    // A task that already ended must not be waited for a second time.
+    if !controls.is_finished() {
+        let_go(&mut controls, input, &leave, wait).await;
     }
     drop(tasks);
     stop_streams(&mut live.adapter, &mut live.hs).await;
     result
+}
+
+/// Ends the session when the phone can be reached another way, instead of waiting for `SILENCE`, or
+/// staying on Wi-Fi with the cable in.
+async fn unless_moved(
+    streaming: impl Future<Output = Result<End, Problem>>,
+    moved: impl Future<Output = Option<device::Phone>>,
+) -> Result<End, Problem> {
+    tokio::select! {
+        biased;
+        r = streaming => r,
+        to = moved => Ok(End::Moved(to)),
+    }
+}
+
+/// Ends the session if the input task stops before it: the picture would go on, but touch and keys
+/// would stay dead. While streaming that task only ends by a bug.
+async fn while_input_works(
+    streaming: impl Future<Output = Result<End, Problem>>,
+    controls: &mut tokio::task::JoinHandle<()>,
+) -> Result<End, Problem> {
+    tokio::select! {
+        biased;
+        r = streaming => r,
+        ended = controls => {
+            eprintln!("link: the input task stopped: {}", ended.err().map_or("ended early".into(), |e| e.to_string()));
+            Err(Problem::Failed("Touch and keys stopped working. Connecting again.".into()))
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -523,6 +734,7 @@ async fn receive(
     live: &Live,
     dark: &Cell<bool>,
     started: Instant,
+    kept: &Kept,
     replaced: &mut bool,
     streamed: &mut bool,
 ) -> Result<End, Problem> {
@@ -536,6 +748,10 @@ async fn receive(
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     // After the PC slept, do not fire every missed tick at once.
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut feedback = Feedback::new();
+    let mut feedback_tick = tokio::time::interval(FEEDBACK_EVERY);
+    // Keeps the rhythm: Windows timers wake late, and `Delay` would add that up.
+    feedback_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let (mut last_datagram, mut opened) = (Instant::now(), Instant::now());
     let mut was_dark = false;
     let stopped = || Problem::Failed("Your iPhone stopped sending its screen. Unlock it.".into());
@@ -578,6 +794,7 @@ async fn receive(
                 if is_rtcp(&datagram.data) { continue; }
                 let Some(p) = RtpPacket::parse(&datagram.data) else { continue };
                 v_seq.add(p.sequence_number);
+                feedback.first_seq = feedback.first_seq.or(v_seq.0);
                 for au in depack.push(p.sequence_number, p.timestamp, p.marker, p.payload) {
                     if au.key {
                         (requests, want_key) = (0, false);
@@ -595,6 +812,7 @@ async fn receive(
                     }
                     let pts_us = started.elapsed().as_micros() as u64;
                     let _ = events.send(LinkEvent::Video { data: au.data, keyframe: au.key, pts_us });
+                    feedback.pictures = feedback.pictures.wrapping_add(1);
                     send(video, v_port, build_frame_ack(v_ours, au.rtp_ts)).await?;
                 }
             }
@@ -607,7 +825,15 @@ async fn receive(
                     let _ = events.send(LinkEvent::Audio(p.payload.to_vec()));
                 }
             }
+            _ = feedback_tick.tick() => {
+                if let Some(packet) = feedback.packet(v_ours, &v_seq) {
+                    send(video, v_port, packet).await?;
+                }
+            }
             _ = tick.tick() => {
+                if !*streamed {
+                    kept.check(Instant::now(), true, events);
+                }
                 // Receiver reports keep both streams alive; without them the phone stops after ~20 s.
                 if v_phone != 0 {
                     send(video, v_port, build_liveness(v_ours, "", &[v_seq.report(v_phone)])).await?;
@@ -679,6 +905,67 @@ fn should_lock(leave: Leave, lit: bool) -> bool {
     leave.lock && lit
 }
 
+/// Milliseconds a clean end may take, and the time Windows gives before the PC sleeps.
+const LONGEST: u64 = 3500;
+const BEFORE_SLEEP: u64 = 1900;
+/// Kept free at the end of either for the Lock press.
+const LOCK_TURN: u64 = 700;
+
+/// How long undoing our changes may take.
+fn undo_time(leave: Leave) -> Duration {
+    Duration::from_millis(match leave {
+        Leave { lock: false, .. } => LONGEST,
+        Leave { sleeping: true, .. } => BEFORE_SLEEP - LOCK_TURN,
+        Leave { sleeping: false, .. } => LONGEST - LOCK_TURN,
+    })
+}
+
+/// How to end from `now` on, and by when our changes have to be undone.
+fn leaving(lock: bool, sleeping: bool, now: Instant) -> (Leave, Instant) {
+    let leave = Leave { lock, sleeping };
+    (leave, now + undo_time(leave))
+}
+
+/// Gives the input task `wait` to end. Locking the PC may be followed at once by its sleep, which
+/// leaves less time than turning off does.
+async fn let_go(controls: &mut tokio::task::JoinHandle<()>, input: &mut Inbox, leave: &Cell<Option<(Leave, Instant)>>, wait: Duration) {
+    let mut over = std::pin::pin!(tokio::time::sleep(wait));
+    loop {
+        tokio::select! {
+            // First, so that a sleep already in the queue is known before the task undoes anything.
+            biased;
+            () = input.falls_asleep(), if leave.get().is_some_and(|(l, _)| !l.sleeping) => {
+                leave.set(leave.get().map(|(l, by)| {
+                    let (l, sooner) = leaving(l.lock, true, Instant::now());
+                    (l, by.min(sooner))
+                }));
+            }
+            _ = &mut *controls => return,
+            () = &mut over => return controls.abort(),
+        }
+    }
+}
+
+/// Runs `undo` no longer than until `by`, which may move, then `lock` whatever became of it.
+async fn undo_then_lock<P>(
+    phone: &mut P,
+    by: impl Fn() -> Option<Instant>,
+    undo: impl AsyncFnOnce(&mut P),
+    lock: impl AsyncFnOnce(&mut P),
+) {
+    let late = async {
+        while by().is_none_or(|t| Instant::now() < t) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = undo(phone) => {}
+        () = late => eprintln!("link: closing, brightness or sound not restored in time"),
+    }
+    lock(phone).await;
+}
+
 struct Controls {
     adapter: AdapterHandle,
     hs: RsdHandshake,
@@ -694,7 +981,8 @@ struct Controls {
     muted: Rc<Mark>,
     /// Whether the phone should be muted, once that was said.
     silent: Option<bool>,
-    leave: Rc<Cell<Option<Leave>>>,
+    /// How to end, and by when our changes have to be undone. A sleep may still change both.
+    leave: Rc<Cell<Option<(Leave, Instant)>>>,
     events: Events,
     pasted: clipboard::Ours,
     opened: Instant,
@@ -783,26 +1071,44 @@ impl Controls {
     }
 
     async fn finish(&mut self, planner: &mut Planner) {
-        let Some(leave) = self.leave.get() else { return };
-        // Before locking: the phone gets its sound back.
-        if should_unmute(leave)
-            && let Err(e) = self.set_silent(false).await
-        {
-            eprintln!("link: not unmuted: {e}");
-        }
-        if self.dimmer.dimmed.get()
-            && let Err(e) = self.apply(&Input::SetDim(false), planner).await
-        {
-            eprintln!("link: brightness not restored: {e}");
-        }
-        if leave.lock {
-            eprintln!("link: closing, lock asked, screen known lit: {}", self.lit.get());
-        }
-        if should_lock(leave, self.lit.get()) {
-            match self.apply(&Input::Button(Button::Lock), planner).await {
-                Ok(()) => eprintln!("link: lock button sent (input service: {})", self.indigo.is_some()),
-                Err(e) => eprintln!("link: not locked: {e}"),
+        let end = self.leave.clone();
+        let Some((leave, _)) = end.get() else { return };
+        let by = || end.get().map(|(_, by)| by);
+        let undo = async |(c, _): &mut (&mut Self, &mut Planner)| {
+            // Before locking: the phone gets its sound back.
+            if end.get().is_some_and(|(l, _)| should_unmute(l))
+                && let Err(e) = c.set_silent(false).await
+            {
+                eprintln!("link: not unmuted: {e}");
             }
+            if c.dimmer.dimmed.get()
+                && let Err(e) = c.undim(by).await
+            {
+                eprintln!("link: brightness not restored: {e}");
+            }
+        };
+        let lock = async |(c, planner): &mut (&mut Self, &mut Planner)| {
+            if leave.lock {
+                eprintln!("link: closing, lock asked, screen known lit: {}", c.lit.get());
+            }
+            if should_lock(leave, c.lit.get()) {
+                match c.apply(&Input::Button(Button::Lock), planner).await {
+                    Ok(()) => eprintln!("link: lock button sent (input service: {})", c.indigo.is_some()),
+                    Err(e) => eprintln!("link: not locked: {e}"),
+                }
+            }
+        };
+        undo_then_lock(&mut (self, planner), by, undo, lock).await;
+    }
+
+    /// Stops dimming and brings the brightness back, if we dimmed it.
+    async fn undim(&mut self, until: impl Fn() -> Option<Instant>) -> Result<(), IdeviceError> {
+        self.dimmer.release().await;
+        match self.indigo.as_mut() {
+            Some(i) if self.dimmer.dimmed.get() => {
+                quiet::restore(&mut quiet::Phone::new(i, &mut self.adapter, &mut self.hs), &self.dimmer, until).await
+            }
+            _ => Ok(()),
         }
     }
 
@@ -830,21 +1136,7 @@ impl Controls {
                     self.dimmer.want.set(true);
                     return Ok(());
                 }
-                self.dimmer.release().await;
-                // Nothing to undo if we never dimmed.
-                if self.indigo.is_none() || !self.dimmer.dimmed.get() {
-                    return Ok(());
-                }
-                if let Some(before) = self.dimmer.dimmed.before()
-                    && let Some(i) = self.indigo.as_mut()
-                    && quiet::restore(i, &mut self.adapter, &mut self.hs, before).await?
-                {
-                    self.dimmer.mark(false);
-                    return Ok(());
-                }
-                // Read now: iOS or a hand on the phone may have changed it since.
-                let now = quiet::level_now(&mut self.adapter, &mut self.hs).await;
-                if quiet::still_dim(now.or(self.dimmer.level.get())) { control::undim() } else { Vec::new() }
+                return self.undim(|| None).await;
             }
             &Input::SetSilent(silent) => return self.set_silent(silent).await,
             Input::Rotate => {
@@ -888,11 +1180,9 @@ impl Controls {
                 }
             }
         }
-        match input {
-            Input::SetDim(false) => self.dimmer.mark(false),
+        if let Input::Button(Button::Lock) = input {
             // The screen is going off: do not press Lock again before it says so.
-            Input::Button(Button::Lock) => self.lit.set(false),
-            _ => {}
+            self.lit.set(false);
         }
         Ok(())
     }
@@ -1035,6 +1325,93 @@ mod tests {
     }
 
     #[test]
+    fn feedback_counts_from_the_first_packet_and_wraps() {
+        let (mut f, mut seq) = (Feedback::new(), SeqCounter::default());
+        assert_eq!(f.packet(9, &seq), None, "nothing arrived yet");
+        seq.add(65534);
+        (f.first_seq, f.pictures) = (seq.0, 7);
+        let of = |f: &Feedback, seq: &SeqCounter| {
+            let p = f.packet(9, seq).unwrap();
+            (u16::from_be_bytes([p[16], p[17]]), u16::from_be_bytes([p[28], p[29]]))
+        };
+        assert_eq!(of(&f, &seq), (7, 0));
+        for n in [65535, 0, 1, 65535] {
+            seq.add(n);
+        }
+        assert_eq!(of(&f, &seq), (7, 3));
+    }
+
+    /// The real receive loop against a pretend phone at the other end of an in-memory tunnel.
+    /// The clock is tokio's paused one, so the time does not depend on this PC.
+    #[test]
+    fn the_phone_is_told_every_50_ms_what_arrived() {
+        use idevice::tcp::adapter::Adapter;
+        const PHONE: u16 = 50001;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().start_paused(true).build().unwrap();
+        rt.block_on(async {
+            let (here, there) = tokio::io::duplex(1 << 20);
+            let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+            let adapter = Adapter::new(Box::new(here), ip("fd00::2"), ip("fd00::1")).to_async_handle();
+            let phone = Adapter::new(Box::new(there), ip("fd00::1"), ip("fd00::2")).to_async_handle();
+            let socket = phone.bind_udp(PHONE).await.unwrap();
+            let (video, audio) = (adapter.bind_udp(0).await.unwrap(), adapter.bind_udp(0).await.unwrap());
+            let to = video.local_port();
+            let hs = RsdHandshake { services: HashMap::new(), protocol_version: 0, properties: HashMap::new(), uuid: String::new() };
+            let live = Live { adapter, video, audio, v: (PHONE, 9, 7), a: (0, 0, 0), hs };
+
+            let (events, _seen) = std::sync::mpsc::channel();
+            let (_app, rx) = unbounded_channel();
+            let (input_tx, _input) = unbounded_channel();
+            let (mut inbox, mut prefs) = (Inbox::new(rx, false), Prefs::default());
+            let (dark, mut replaced, mut streamed) = (Cell::new(false), false, false);
+            let kept = Kept::default();
+            let receiving = receive(
+                &events, &mut inbox, &mut prefs, &input_tx, &live, &dark, Instant::now(), &kept, &mut replaced, &mut streamed,
+            );
+
+            let playing = async {
+                // Every RCTL within `ms`: when it came, its clock, pictures and packets.
+                let began = tokio::time::Instant::now();
+                let listen = async |ms: u64| {
+                    let (end, mut got) = (tokio::time::Instant::now() + Duration::from_millis(ms), Vec::new());
+                    while let Ok(d) = tokio::time::timeout_at(end, socket.recv()).await {
+                        let d = d.unwrap().data;
+                        if d.len() == 32 && d[1] == 204 && &d[8..12] == b"RCTL" {
+                            assert_eq!(d[4..8], 9u32.to_be_bytes(), "our own SSRC");
+                            let n = |at: usize| u16::from_be_bytes([d[at], d[at + 1]]);
+                            got.push((began.elapsed().as_millis() as u64, n(24), n(16), n(28)));
+                        }
+                    }
+                    got
+                };
+                assert_eq!(listen(500).await, [], "sent before the first packet");
+                // Parameter sets and a key frame, then one more picture: five packets, two pictures.
+                let packets = [(32u8, 0u32, false), (33, 0, false), (34, 0, false), (19, 0, true), (1, 750, true)];
+                for (seq, (kind, ts, last)) in (65533u16..=65535).chain(0..).zip(packets) {
+                    let mut p = vec![0x80, 100 | u8::from(last) << 7];
+                    p.extend(seq.to_be_bytes());
+                    p.extend(ts.to_be_bytes());
+                    p.extend(7u32.to_be_bytes());
+                    p.extend([kind << 1, 1, 5]);
+                    socket.send_to(to, p).await.unwrap();
+                }
+                listen(1000).await
+            };
+            let got = tokio::select! {
+                r = receiving => panic!("the session ended: {}", r.is_ok()),
+                got = playing => got,
+            };
+            assert!((19..=21).contains(&got.len()), "{} in a second", got.len());
+            for (a, b) in got.iter().zip(&got[1..]) {
+                assert!((45..=55).contains(&(b.0 - a.0)), "{got:?}");
+                assert!((45..=55).contains(&b.1.wrapping_sub(a.1)), "{got:?}");
+            }
+            let last = got.last().unwrap();
+            assert_eq!((last.2, last.3), (2, 4), "pictures, packets after the first");
+        });
+    }
+
+    #[test]
     fn reads_the_stream_config() {
         let n = |v: u64| plist::Value::Integer(v.into());
         let cfg = dict(&[("SourcePort", n(50001)), ("LocalSSRC", n(7)), ("RemoteSSRC", n(9))]);
@@ -1088,6 +1465,116 @@ mod tests {
             assert!(matches!(bug.await, Err(Problem::Failed(_))));
             assert!(matches!(caught(async { Ok::<_, Problem>(1) }).await, Ok(1)));
         });
+    }
+
+    #[test]
+    fn an_input_task_that_panics_ends_the_session() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        tokio::task::LocalSet::new().block_on(&rt, async {
+            let mut broken = tokio::task::spawn_local(async { panic!("a bug in the input task") });
+            let session = while_input_works(std::future::pending(), &mut broken);
+            let ended = tokio::time::timeout(Duration::from_secs(5), session).await.expect("the session went on");
+            assert!(matches!(ended, Err(Problem::Failed(_))));
+            assert!(broken.is_finished(), "the clean-up must not wait for it again");
+
+            let mut working = tokio::task::spawn_local(std::future::pending());
+            assert!(matches!(while_input_works(async { Ok(End::Closed) }, &mut working).await, Ok(End::Closed)));
+            assert!(!working.is_finished());
+        });
+    }
+
+    fn wait<T>(f: impl Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap().block_on(f)
+    }
+
+    #[test]
+    fn a_pulled_cable_ends_a_silent_session_at_once() {
+        let began = Instant::now();
+        // Silent, as `receive` is until `SILENCE` is over.
+        let silent = async {
+            tokio::time::sleep(SILENCE).await;
+            Err(lost())
+        };
+        let pulled = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            None
+        };
+        assert!(matches!(wait(unless_moved(silent, pulled)), Ok(End::Moved(None))));
+        assert!(began.elapsed() < Duration::from_secs(1), "waited for the silence");
+        assert!(matches!(wait(unless_moved(async { Err(lost()) }, std::future::pending())), Err(Problem::Failed(_))));
+    }
+
+    #[test]
+    fn a_cable_plugged_in_ends_the_pause_between_attempts() {
+        let run = |cable: Option<u64>, close: bool| {
+            let (tx, rx) = unbounded_channel();
+            let (mut inbox, mut prefs) = (Inbox::new(rx, false), Prefs::default());
+            tx.send(crate::inbox::Msg::Input(Input::SetDim(true))).unwrap();
+            if close {
+                tx.send(crate::inbox::Msg::Close).unwrap();
+            }
+            let changed = async {
+                match cable {
+                    Some(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
+                    None => std::future::pending().await,
+                }
+            };
+            let began = Instant::now();
+            let cut = wait(rest(Duration::from_secs(2), changed, &mut inbox, &mut prefs));
+            assert!(prefs.dim, "a setting changed meanwhile is kept");
+            (cut, began.elapsed() < Duration::from_secs(1))
+        };
+        assert_eq!(run(Some(100), false), (true, true));
+        assert_eq!(run(None, false), (false, false), "nothing changed: the whole pause");
+        assert_eq!(run(None, true), (false, true), "closing does not wait");
+    }
+
+    #[test]
+    fn what_may_cut_off_a_connection_being_made() {
+        assert!(give_up(Stage::Reaching, true) && give_up(Stage::Reaching, false));
+        assert!(give_up(Stage::Starting, true) && !give_up(Stage::Starting, false));
+        assert!(!give_up(Stage::Preparing, true) && !give_up(Stage::Preparing, false));
+    }
+
+    #[test]
+    fn the_picture_stays_during_a_handover_but_not_for_ever() {
+        let (events, seen) = std::sync::mpsc::channel();
+        let told = || seen.try_iter().map(|e| if let LinkEvent::State(s) = e { s } else { panic!("{e:?}") }).collect::<Vec<_>>();
+        let now = Instant::now();
+        for (found, says) in [(false, LinkState::Searching), (true, LinkState::Connecting)] {
+            let kept = Kept(Cell::new(Some(now + KEEP_PICTURE)));
+            kept.check(now + Duration::from_secs(2), found, &events);
+            assert!(kept.on() && told().is_empty());
+            kept.check(now + KEEP_PICTURE, found, &events);
+            kept.check(now + KEEP_PICTURE * 2, found, &events);
+            assert!(!kept.on());
+            assert_eq!(told(), [says], "said once");
+        }
+        Kept::default().check(now, true, &events);
+        assert!(told().is_empty(), "not a handover");
+    }
+
+    #[test]
+    fn a_reconnect_starts_from_the_last_rotation_of_that_phone() {
+        let (events, seen) = std::sync::mpsc::channel();
+        let told = || seen.try_iter().map(|e| if let LinkEvent::Rotation(r) = e { r } else { panic!("{e:?}") }).collect::<Vec<_>>();
+        let mut prefs = Prefs::default();
+        let first = prefs.start_rotation("A", &events);
+        assert_eq!(told(), [0]);
+        first.set(90);
+        assert_eq!(prefs.start_rotation("A", &events).get(), 90);
+        assert_eq!(told(), [90], "no turn to portrait and back");
+        assert_eq!(prefs.start_rotation("B", &events).get(), 0, "another phone");
+        assert_eq!(told(), [0]);
+    }
+
+    #[test]
+    fn the_trust_question_comes_with_its_line_in_the_setup_list() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        ask_for_trust(&tx);
+        assert!(matches!(rx.try_recv(), Ok(LinkEvent::Need(Need::Trust))), "before the state");
+        assert!(matches!(rx.try_recv(), Ok(LinkEvent::State(LinkState::Failed(t))) if t.contains("Tap Trust")));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
@@ -1188,6 +1675,109 @@ mod tests {
         assert!(should_lock(Leave { lock: true, sleeping: false }, true));
         assert!(!should_lock(Leave { lock: true, sleeping: false }, false));
         assert!(!should_lock(Leave { lock: false, sleeping: false }, true));
+    }
+
+    #[test]
+    fn a_slow_brightness_restore_does_not_keep_the_phone_unlocked() {
+        let time = |lock, sleeping| undo_time(Leave { lock, sleeping }).as_millis();
+        assert_eq!((time(true, true), time(true, false), time(false, true)), (1200, 2800, 3500));
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let end = |by: Duration, takes: Duration| {
+            let (mut sent, began) = (Vec::new(), Instant::now());
+            let undo = async |sent: &mut Vec<&str>| {
+                tokio::time::sleep(takes).await;
+                sent.push("bright");
+            };
+            rt.block_on(undo_then_lock(&mut sent, || Some(began + by), undo, async |sent| sent.push("lock")));
+            assert!(began.elapsed() < Duration::from_secs(5), "waited for the slow restore");
+            sent
+        };
+        assert_eq!(end(Duration::from_millis(50), Duration::from_secs(10)), ["lock"]);
+        assert_eq!(end(Duration::from_secs(3), Duration::from_millis(10)), ["bright", "lock"]);
+    }
+
+    #[test]
+    fn turned_off_while_dimmed_the_brightness_comes_back_as_on_closing() {
+        use crate::quiet::tests::{at, dimmed_from, fake};
+        for end in [crate::inbox::Msg::Off(true), crate::inbox::Msg::Close] {
+            wait(async {
+                let (tx, rx) = unbounded_channel();
+                let mut inbox = Inbox::new(rx, false);
+                tx.send(end).unwrap();
+                assert_eq!(inbox.recv().await, None);
+                let (leave, by) = leaving(true, inbox.asleep(), Instant::now());
+                assert!(should_unmute(leave) && should_lock(leave, true));
+                let (mut phone, dimmer) = (fake(Some(0.0)), dimmed_from(0.59, true));
+                phone.slow = Duration::from_millis(100);
+                let undo = async |p: &mut _| quiet::restore(p, &dimmer, || Some(by)).await.unwrap();
+                let mut locked = false;
+                undo_then_lock(&mut phone, || Some(by), undo, async |p| locked = at(p, 0.59)).await;
+                assert!(locked, "bright before the phone is locked");
+                assert!(!dimmer.dimmed.get(), "no mark left for the next session");
+            });
+        }
+    }
+
+    #[test]
+    fn a_sleep_right_after_turning_off_leaves_less_time() {
+        use crate::inbox::Msg;
+        // What the input task finds when it starts to undo, and when it ends.
+        let run = |queued: Vec<Msg>, later: Option<Msg>, had: Duration| {
+            wait(tokio::task::LocalSet::new().run_until(async move {
+                let (tx, rx) = unbounded_channel();
+                let mut inbox = Inbox::new(rx, false);
+                queued.into_iter().for_each(|m| tx.send(m).unwrap());
+                assert_eq!(inbox.recv().await, None);
+                let began = Instant::now();
+                let leave = Rc::new(Cell::new(Some((Leave { lock: true, sleeping: false }, began + had))));
+                let (seen, told) = (Rc::new(Cell::new(None)), leave.clone());
+                let mut controls = tokio::task::spawn_local({
+                    let seen = seen.clone();
+                    async move {
+                        let first = told.get().unwrap().0.sleeping;
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        if let Some(m) = later {
+                            tx.send(m).unwrap();
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        let (end, by) = told.get().unwrap();
+                        assert!(end.lock);
+                        seen.set(Some((first, end.sleeping, by - began)));
+                    }
+                });
+                let_go(&mut controls, &mut inbox, &leave, Duration::from_secs(5)).await;
+                assert!(inbox.paused());
+                seen.get().unwrap()
+            }))
+        };
+        let long = undo_time(Leave { lock: true, sleeping: false });
+        let short = |d: Duration| d < Duration::from_millis(BEFORE_SLEEP);
+        let (first, last, by) = run(vec![Msg::Off(true), Msg::Sleep(true)], None, long);
+        assert!(first && last && short(by), "known before anything is undone: {by:?}");
+        let (first, last, by) = run(vec![Msg::Off(true)], Some(Msg::Sleep(true)), long);
+        assert!(!first && last && short(by), "while undoing: {by:?}");
+        assert_eq!(run(vec![Msg::Off(true), Msg::Off(false)], None, long), (false, false, long), "unlocked at once");
+        let little = Duration::from_millis(300);
+        assert_eq!(run(vec![Msg::Off(true)], Some(Msg::Sleep(true)), little), (false, true, little), "never more time");
+    }
+
+    #[test]
+    fn an_input_task_that_hangs_is_given_up_on_after_a_quick_off_and_on() {
+        use crate::inbox::Msg;
+        wait(tokio::task::LocalSet::new().run_until(async {
+            let (tx, rx) = unbounded_channel();
+            let mut inbox = Inbox::new(rx, false);
+            for m in [Msg::Off(true), Msg::Off(false), Msg::Input(Input::Rotate)] {
+                tx.send(m).unwrap();
+            }
+            assert_eq!(inbox.recv().await, None);
+            let leave = Cell::new(Some(leaving(false, inbox.asleep(), Instant::now())));
+            let mut controls = tokio::task::spawn_local(std::future::pending());
+            let_go(&mut controls, &mut inbox, &leave, Duration::from_millis(50)).await;
+            assert!(controls.await.unwrap_err().is_cancelled());
+            assert!(!inbox.wake(|_| {}).await);
+            assert_eq!(inbox.recv().await, Some(Input::Rotate), "the next session runs");
+        }));
     }
 
     #[test]

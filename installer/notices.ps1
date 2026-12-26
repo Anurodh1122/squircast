@@ -34,7 +34,7 @@ foreach ($f in $notes) { Add-Part ([IO.Path]::GetRelativePath($root, $f.FullName
 
 $without = @()
 $fdk = $false
-foreach ($p in $meta.packages | Where-Object { $used.Contains($_.id) -and $_.source } | Sort-Object name, version) {
+foreach ($p in $meta.packages | Where-Object { $used.Contains($_.id) -and $_.id -notin $meta.workspace_members } | Sort-Object name, version) {
     $dir = Split-Path $p.manifest_path
     $files = @(Get-ChildItem $dir -File | Where-Object Name -Match '^(LICEN[CS]E|COPYING|NOTICE|UNLICENSE)')
     if ($p.name -eq 'fdk-aac-sys') {

@@ -51,6 +51,17 @@ fn portrait_and_size_changes() {
     play(&mut decoder, SMALL, 590, 1280);
 }
 
+/// Opening and closing many times must not crash, fail or run out of anything.
+#[test]
+fn many_decoders_in_a_row() {
+    let (device, _context) = create_device(None).unwrap();
+    let units = units(SMALL);
+    for i in 0..200 {
+        let mut decoder = Decoder::new(&device, Codec::Hevc).unwrap_or_else(|e| panic!("decoder {i}: {e:#}"));
+        assert!(decoder.decode(units[0], 0).unwrap().is_some(), "decoder {i}");
+    }
+}
+
 #[test]
 fn starts_only_on_a_key_frame() {
     let (device, _context) = create_device(None).unwrap();

@@ -1,3 +1,4 @@
 target/
 refs/
 *.log
+.claude/worktrees/

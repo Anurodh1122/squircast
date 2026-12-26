@@ -108,13 +108,14 @@ Tick these in the window menu or the tray menu:
 | Lock iPhone when closing | Off | Locks the phone when you quit or turn SquirCast off, and when the PC goes to sleep. |
 | Always on top | Off | Keeps the window above others. |
 | Silence iPhone while mirroring | On | Mutes the phone itself; unmutes when you quit or turn SquirCast off. After PC sleep it stays muted until then. |
+| Global shortcut to show or hide | Off | Ctrl+Alt+Shift+H, from any program, shows the window or turns SquirCast off to the tray. |
 | Start with Windows (tray menu) | Off | When you sign in, starts SquirCast in the tray, turned off. Click the icon to connect. |
 
 Files are in `%LOCALAPPDATA%\squircast`. For a fixed or VPN address of the phone, put the IP or host name on one line in a file named `address` there (not tested with a VPN).
 
 ## Troubleshooting
 
-The log is `%LOCALAPPDATA%\squircast\log` (the run before it is `log.old`).
+The log is `%LOCALAPPDATA%\squircast\log` (the run before it is `log.old`). After a crash the next start offers to open a short report, kept there as `crash.txt`. It is not sent anywhere; paste it into an issue if you want to.
 
 | Problem | Try |
 |---|---|

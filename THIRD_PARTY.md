@@ -11,6 +11,7 @@ that is not an open source licence in the OSI sense and grants no patent rights.
 | Project | Licence | What was used |
 |---|---|---|
 | [iDevBench / iPhone-location-spoofer](https://github.com/YK3D/iPhone-location-spoofer), `standalone/src` only | MIT, Copyright (c) 2026 YK3D | Stream setup, feedback, input, rotation, RTP/HEVC depacketiser, button and gesture tables, device discovery, pairing, error texts, developer disk image download, sound decoder setup. `browser/` in that repository is GPL and was not used. |
+| [idevice](https://github.com/jkcoxson/idevice) 0.1.68, in `third_party/idevice` | MIT, Copyright 2026 Jackson Coxson (`third_party/idevice/LICENSE.txt`) | The whole library, with changes listed in `third_party/idevice/SQUIRCAST.md`. The check of the iPhone's identity is adapted from the fork [Derrors/idevice](https://github.com/Derrors/idevice), same licence. |
 | [iphone-control](https://github.com/Derrors/iphone-control) | MIT | Notes only, on which developer disk image iOS 27 takes. No code was copied. |
 
 Licence of the iDevBench parts:
@@ -217,7 +218,7 @@ Where a crate offers a choice of licences, MIT is used here when its text is ava
 | hashbrown | 0.17.2 | MIT OR Apache-2.0 | https://crates.io/crates/hashbrown/0.17.2 |
 | http | 1.6.0 | MIT OR Apache-2.0 | https://crates.io/crates/http/1.6.0 |
 | httparse | 1.10.1 | MIT OR Apache-2.0 | https://crates.io/crates/httparse/1.10.1 |
-| idevice | 0.1.68 | MIT | https://crates.io/crates/idevice/0.1.68 |
+| idevice | 0.1.68, changed | MIT | `third_party/idevice`, from https://crates.io/crates/idevice/0.1.68 |
 | if-addrs | 0.15.0 | MIT OR BSD-3-Clause | https://crates.io/crates/if-addrs/0.15.0 |
 | indexmap | 2.15.0 | Apache-2.0 OR MIT | https://crates.io/crates/indexmap/2.15.0 |
 | itoa | 1.0.19 | MIT OR Apache-2.0 | https://crates.io/crates/itoa/1.0.19 |

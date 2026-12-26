@@ -31,6 +31,10 @@ fn main() -> anyhow::Result<()> {
     }
     mirror_ui::migrate_data();
     mirror_ui::log_to_file(env!("CARGO_PKG_VERSION"));
+    // Not at sign-in: the question would hold up the start in the tray. It waits for a normal start.
+    if !off {
+        mirror_ui::offer_crash_report();
+    }
     let h264 = mirror_video::preferred_codec() == mirror_video::Codec::H264;
     if h264 {
         eprintln!("app: no HEVC decoder, asking the iPhone for H.264");
@@ -62,6 +66,7 @@ fn main() -> anyhow::Result<()> {
         Err(_) => "an internal error".into(),
     };
     eprintln!("app: ended: {why}");
+    mirror_ui::write_crash_report(env!("CARGO_PKG_VERSION"), &why);
     mirror_ui::fatal(&format!("SquirCast had to stop: {why}.\n\nDetails are in %LOCALAPPDATA%\\squircast\\log."));
     result.unwrap_or(Ok(()))
 }
