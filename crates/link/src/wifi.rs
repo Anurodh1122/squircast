@@ -2,9 +2,8 @@
 //! address first, then the phone's own `_apple-mobdev2._tcp` announcement. The service was
 //! seen to leave out a phone that was announcing itself (2026-12-22).
 
-use idevice::{
-    IdeviceError, IdeviceService, lockdown::LockdownClient, pairing_file::PairingFile, provider::TcpProvider,
-};
+use crate::net::{self, Network};
+use idevice::{IdeviceError, IdeviceService, lockdown::LockdownClient, pairing_file::PairingFile};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -58,11 +57,6 @@ fn pairing(udid: &str) -> Option<PairingFile> {
     PairingFile::read_from_file(base.join("Apple").join("Lockdown").join(format!("{udid}.plist"))).ok()
 }
 
-/// Another handle to the same phone.
-pub fn same(p: &TcpProvider) -> TcpProvider {
-    TcpProvider { addr: p.addr, scope_id: p.scope_id, pairing_file: p.pairing_file.clone(), label: p.label.clone() }
-}
-
 /// What an address said to one pairing.
 enum Answer<T> {
     Yes(T),
@@ -88,10 +82,28 @@ async fn first_match<T>(addresses: &[IpAddr], pairings: usize, check: impl Async
 }
 
 /// A provider for `ip`, if an iPhone there accepts our pairing.
-async fn verified(ip: IpAddr, pairing_file: &PairingFile) -> Answer<TcpProvider> {
+async fn verified(ip: IpAddr, pairing_file: &PairingFile) -> Answer<Network> {
+    past_or_through(net::past_a_vpn(ip), async |from| asked(ip, from, pairing_file).await).await
+}
+
+/// Asks from `past`, the address that avoids a VPN, if there is one, else the way Windows chooses.
+async fn past_or_through<T>(past: Option<Ipv4Addr>, ask: impl AsyncFn(Option<Ipv4Addr>) -> Answer<T>) -> Answer<T> {
+    if past.is_some() {
+        eprintln!("link: a VPN takes the traffic of this network, connecting past it");
+        let direct = ask(past).await;
+        if !matches!(direct, Answer::Silent) {
+            return direct;
+        }
+        // Perhaps a network elsewhere with the same addresses.
+        eprintln!("link: no answer past the VPN, going through it");
+    }
+    ask(None).await
+}
+
+async fn asked(ip: IpAddr, from: Option<Ipv4Addr>, pairing_file: &PairingFile) -> Answer<Network> {
     let reached = std::cell::Cell::new(false);
     let no = || if reached.get() { Answer::Refused } else { Answer::Silent };
-    let provider = TcpProvider { addr: ip, scope_id: None, pairing_file: pairing_file.clone(), label: "squircast".into() };
+    let provider = Network { addr: ip, from, pairing_file: pairing_file.clone() };
     let check = async {
         let mut ld = LockdownClient::connect(&provider).await.map_err(|e| e.to_string())?;
         reached.set(true);
@@ -148,7 +160,7 @@ fn set_address() -> Option<String> {
 
 /// The phone over the network: the set address, the last address, then its own announcement.
 /// Needs one earlier "Trust This Computer" over the cable.
-pub async fn find() -> Option<(TcpProvider, String)> {
+pub async fn find() -> Option<(Network, String)> {
     let pairings = pairings();
     either(at_known_address(&pairings), announced(&pairings)).await
 }
@@ -170,7 +182,7 @@ async fn either<T>(first: impl Future<Output = Option<T>>, second: impl Future<O
     }
 }
 
-async fn at_known_address(pairings: &[(String, PairingFile)]) -> Option<(TcpProvider, String)> {
+async fn at_known_address(pairings: &[(String, PairingFile)]) -> Option<(Network, String)> {
     let mut addresses = Vec::new();
     if let Some(host) = set_address()
         && let Ok(Ok(found)) = tokio::time::timeout(Duration::from_secs(3), tokio::net::lookup_host((host.as_str(), 62078u16))).await
@@ -189,7 +201,7 @@ async fn at_known_address(pairings: &[(String, PairingFile)]) -> Option<(TcpProv
     Some((p, udid.clone()))
 }
 
-async fn announced(pairings: &[(String, PairingFile)]) -> Option<(TcpProvider, String)> {
+async fn announced(pairings: &[(String, PairingFile)]) -> Option<(Network, String)> {
     let macs: Vec<&str> = pairings.iter().map(|(_, p)| p.wifi_mac_address.as_str()).collect();
     for (n, ip) in browse(&macs, Duration::from_secs(3)).await {
         let (udid, pairing) = &pairings[n];
@@ -267,6 +279,25 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         assert_eq!(rt.block_on(first_match(&[gone, phone], 3, check)), Some(("phone", 2)));
         assert_eq!(asked.into_inner(), [(gone, 0), (phone, 0), (phone, 1), (phone, 2)]);
+    }
+
+    #[test]
+    fn a_phone_that_does_not_answer_past_the_vpn_is_asked_through_it() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let ways = |past: Option<Ipv4Addr>, direct: fn() -> Answer<()>| {
+            let asked = std::cell::RefCell::new(Vec::new());
+            let ask = async |from: Option<Ipv4Addr>| {
+                asked.borrow_mut().push(from);
+                if from.is_some() { direct() } else { Answer::Yes(()) }
+            };
+            rt.block_on(past_or_through(past, ask));
+            asked.into_inner()
+        };
+        let home = Some(Ipv4Addr::new(192, 168, 7, 20));
+        assert_eq!(ways(home, || Answer::Yes(())), [home]);
+        assert_eq!(ways(home, || Answer::Refused), [home]);
+        assert_eq!(ways(home, || Answer::Silent), [home, None]);
+        assert_eq!(ways(None, || Answer::Silent), [None]);
     }
 
     #[test]

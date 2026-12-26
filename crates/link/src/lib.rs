@@ -4,6 +4,7 @@
 mod clipboard;
 mod control;
 mod ddi;
+mod delay;
 mod device;
 mod files;
 mod hevc;
@@ -11,6 +12,7 @@ mod hevc;
 mod identity;
 mod inbox;
 mod marks;
+mod net;
 mod offer;
 mod quiet;
 mod session;

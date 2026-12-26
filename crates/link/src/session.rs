@@ -2,6 +2,7 @@
 //! Ported from iDevBench `standalone/src/screen/session.rs` (MIT, see THIRD_PARTY.md).
 
 use crate::control::{self, Planner, Step};
+use crate::delay::Delay;
 use crate::device::{self, Problem};
 use crate::inbox::Inbox;
 use crate::marks::{Mark, Marks};
@@ -758,6 +759,7 @@ async fn receive(
     // After the PC slept, do not fire every missed tick at once.
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut feedback = Feedback::new();
+    let mut delay = Delay::wanted();
     let mut feedback_tick = tokio::time::interval(FEEDBACK_EVERY);
     // Keeps the rhythm: Windows timers wake late, and `Delay` would add that up.
     feedback_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -802,7 +804,11 @@ async fn receive(
                 last_datagram = Instant::now();
                 if is_rtcp(&datagram.data) { continue; }
                 let Some(p) = RtpPacket::parse(&datagram.data) else { continue };
-                v_seq.add(p.sequence_number);
+                if v_seq.add(p.sequence_number)
+                    && let (Some(d), Some(seq)) = (&mut delay, v_seq.0)
+                {
+                    d.video(seq);
+                }
                 feedback.first_seq = feedback.first_seq.or(v_seq.0);
                 for au in depack.push(p.sequence_number, p.timestamp, p.marker, p.payload) {
                     if au.key {
@@ -827,6 +833,9 @@ async fn receive(
                 if is_rtcp(&datagram.data) { continue; }
                 let Some(p) = RtpPacket::parse(&datagram.data) else { continue };
                 if a_seq.add(p.sequence_number) && !p.payload.is_empty() {
+                    if let (Some(d), Some(seq)) = (&mut delay, a_seq.0) {
+                        d.sound(seq, last_datagram);
+                    }
                     let _ = events.send(LinkEvent::Audio(p.payload.to_vec()));
                 }
             }
@@ -838,6 +847,9 @@ async fn receive(
             _ = tick.tick() => {
                 if !*streamed {
                     kept.check(Instant::now(), true, events);
+                }
+                if let Some(line) = delay.as_mut().and_then(|d| d.report(Instant::now())) {
+                    eprintln!("link: {line}");
                 }
                 // Receiver reports keep both streams alive; without them the phone stops after ~20 s.
                 if v_phone != 0 {

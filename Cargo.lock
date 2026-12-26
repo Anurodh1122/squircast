@@ -756,6 +756,7 @@ dependencies = [
  "tokio-rustls",
  "ureq",
  "uuid",
+ "windows",
 ]
 
 [[package]]

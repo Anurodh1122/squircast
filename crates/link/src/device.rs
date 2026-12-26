@@ -175,7 +175,7 @@ pub async fn find() -> Result<Phone, Problem> {
         Err(found) => found,
     };
     if let Some((provider, udid)) = on_wifi {
-        let beat = crate::wifi::same(&provider);
+        let beat = provider.clone();
         return Ok(Phone { provider: Box::new(provider), udid, beat: Some(Box::new(beat)), cable: None });
     }
     if let Some((d, _)) = cable {

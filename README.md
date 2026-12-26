@@ -125,6 +125,7 @@ The log is `%LOCALAPPDATA%\squircast\log` (the run before it is `log.old`). Afte
 | Stays on "Searching for iPhone" | Unlock the phone. Use the cable. For Wi-Fi, check both are on the same network and the first cable connection was done. |
 | "Could not prepare your iPhone" | Unlock it, check Developer Mode, check the Internet connection. The preparation is repeated after every phone restart. |
 | Trust was refused | Unplug, plug in again and tap Trust. |
+| Picture or sound stutters on Wi-Fi | Start SquirCast with the environment variable `MIRROR_DELAY=1`. Every minute the log then says how late the sound came and how many video packets were missing. Large numbers mean the network, small ones the PC. |
 
 ### Known limits
 

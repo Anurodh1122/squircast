@@ -15,6 +15,9 @@
 - When the PC goes to sleep right after SquirCast was turned off, the iPhone is still locked in time if that option is on, and Mute is not pressed into a connection that is going away. Not yet tried on a phone.
 - What SquirCast remembers about a silenced or dimmed iPhone survives a file that could not be written or was damaged, and Mute is no longer pressed when there is no time left to let go of it. The iPhone still does not say whether it is muted, so silencing can still end up the wrong way round. Not yet tried on a phone.
 - The log says when Mute was pressed, and which way.
+- On Wi-Fi, a VPN that takes over the home network (Tailscale with a shared subnet) no longer carries picture and sound: SquirCast connects to the iPhone directly, and through the VPN only if that gets no answer. On the PC where the picture stuttered, the slowest 1% of pings to the iPhone took over 23 and 47 ms through the VPN (two runs), and over 15 ms past it. Whether this ends the stutter is not known: not yet tried in a session.
+- On Wi-Fi, Windows acknowledges the iPhone's packets at once. Before, small packets such as sound came in bursts about 45 ms apart (measured with a stand-in for the phone: 10 ms now). Not yet tried on a phone.
+- `MIRROR_DELAY=1` writes a line to the log for every minute of streaming that says how evenly the iPhone's packets arrive, to tell a network stutter from a slow PC.
 
 ## 0.1.1
 
